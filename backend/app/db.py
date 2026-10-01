@@ -189,12 +189,13 @@ class Database:
     def mark_transcribing(self, consultation_id: str) -> None:
         """状态机流转：pending → transcribing（条件更新保证不重复流转）。"""
         with _connect(self._db_path) as conn:
-            cur = conn.execute(
-                "UPDATE consultations SET status = ? WHERE id = ? AND status = ?",
-                (ConsultationStatus.TRANSCRIBING.value, consultation_id, ConsultationStatus.PENDING.value),
+            self._transition(
+                conn,
+                consultation_id,
+                from_status=ConsultationStatus.PENDING,
+                to_status=ConsultationStatus.TRANSCRIBING,
+                action="开始转写",
             )
-            if cur.rowcount != 1:
-                raise RuntimeError(f"问诊 {consultation_id} 不处于 pending 状态，无法开始转写")
 
     def finish_transcription(
         self, consultation_id: str, segments: list[TranscriptSegment]
@@ -212,12 +213,13 @@ class Database:
             for idx, seg in enumerate(segments)
         ]
         with _connect(self._db_path) as conn:
-            cur = conn.execute(
-                "UPDATE consultations SET status = ? WHERE id = ? AND status = ?",
-                (ConsultationStatus.TRANSCRIBED.value, consultation_id, ConsultationStatus.TRANSCRIBING.value),
+            self._transition(
+                conn,
+                consultation_id,
+                from_status=ConsultationStatus.TRANSCRIBING,
+                to_status=ConsultationStatus.TRANSCRIBED,
+                action="完成转写",
             )
-            if cur.rowcount != 1:
-                raise RuntimeError(f"问诊 {consultation_id} 不处于 transcribing 状态，无法完成转写")
             conn.execute(
                 "DELETE FROM transcript_segments WHERE consultation_id = ?", (consultation_id,)
             )
@@ -228,17 +230,19 @@ class Database:
             )
 
     def fail_transcription(self, consultation_id: str, message: str) -> None:
-        """状态机流转：transcribing → failed，记录中文错误信息。"""
+        """状态机流转：transcribing → failed，记录中文错误信息。
+
+        兜底路径 required=False：状态已被并发改走时不覆盖他方状态、也不报错。
+        """
         with _connect(self._db_path) as conn:
-            conn.execute(
-                "UPDATE consultations SET status = ?, error_message = ? "
-                "WHERE id = ? AND status = ?",
-                (
-                    ConsultationStatus.FAILED.value,
-                    message,
-                    consultation_id,
-                    ConsultationStatus.TRANSCRIBING.value,
-                ),
+            self._transition(
+                conn,
+                consultation_id,
+                from_status=ConsultationStatus.TRANSCRIBING,
+                to_status=ConsultationStatus.FAILED,
+                action="标记转写失败",
+                error_message=message,
+                required=False,
             )
 
     def list_segments(self, consultation_id: str) -> list[TranscriptSegmentWithId]:
@@ -263,12 +267,13 @@ class Database:
     def mark_extracting(self, consultation_id: str) -> None:
         """状态机流转：transcribed → extracting（条件更新保证不重复流转）。"""
         with _connect(self._db_path) as conn:
-            cur = conn.execute(
-                "UPDATE consultations SET status = ? WHERE id = ? AND status = ?",
-                (ConsultationStatus.EXTRACTING.value, consultation_id, ConsultationStatus.TRANSCRIBED.value),
+            self._transition(
+                conn,
+                consultation_id,
+                from_status=ConsultationStatus.TRANSCRIBED,
+                to_status=ConsultationStatus.EXTRACTING,
+                action="开始抽取",
             )
-            if cur.rowcount != 1:
-                raise RuntimeError(f"问诊 {consultation_id} 不处于 transcribed 状态，无法开始抽取")
 
     def save_draft(self, consultation_id: str, draft: Draft) -> None:
         """状态机流转：extracting → draft_ready，并落库初稿字段（同一事务）。
@@ -289,12 +294,13 @@ class Database:
             if value is not None
         ]
         with _connect(self._db_path) as conn:
-            cur = conn.execute(
-                "UPDATE consultations SET status = ? WHERE id = ? AND status = ?",
-                (ConsultationStatus.DRAFT_READY.value, consultation_id, ConsultationStatus.EXTRACTING.value),
+            self._transition(
+                conn,
+                consultation_id,
+                from_status=ConsultationStatus.EXTRACTING,
+                to_status=ConsultationStatus.DRAFT_READY,
+                action="完成初稿",
             )
-            if cur.rowcount != 1:
-                raise RuntimeError(f"问诊 {consultation_id} 不处于 extracting 状态，无法完成初稿")
             for table in ("draft_fields", "draft_working_fields"):
                 conn.execute(
                     f"DELETE FROM {table} WHERE consultation_id = ?", (consultation_id,)
@@ -351,6 +357,40 @@ class Database:
                 (name, gender, age, consultation_id),
             )
         return {"name": name, "gender": gender, "age": age}
+
+    @staticmethod
+    def _transition(
+        conn: sqlite3.Connection,
+        consultation_id: str,
+        *,
+        from_status: ConsultationStatus,
+        to_status: ConsultationStatus,
+        action: str,
+        error_message: str | None = None,
+        required: bool = True,
+    ) -> None:
+        """同形条件状态流转：仅当问诊处于 from_status 时更新为 to_status。
+
+        六处状态机 UPDATE 的统一形状（调用方在同事务内做各自的附加写入）：
+        - error_message 非 None 时一并写入（失败兜底路径）；
+        - required=True 要求流转必须命中（rowcount=1），否则视为状态被并发改走，
+          抛 RuntimeError；required=False 用于失败兜底——不覆盖他方状态、也不报错。
+        """
+        if error_message is None:
+            cur = conn.execute(
+                "UPDATE consultations SET status = ? WHERE id = ? AND status = ?",
+                (to_status.value, consultation_id, from_status.value),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE consultations SET status = ?, error_message = ? "
+                "WHERE id = ? AND status = ?",
+                (to_status.value, error_message, consultation_id, from_status.value),
+            )
+        if required and cur.rowcount != 1:
+            raise RuntimeError(
+                f"问诊 {consultation_id} 不处于 {from_status.value} 状态，无法{action}"
+            )
 
     @staticmethod
     def _require_status(
@@ -413,17 +453,19 @@ class Database:
         ]
 
     def fail_extraction(self, consultation_id: str, message: str) -> None:
-        """状态机流转：extracting → failed，记录中文错误信息。"""
+        """状态机流转：extracting → failed，记录中文错误信息。
+
+        兜底路径 required=False：状态已被并发改走时不覆盖他方状态、也不报错。
+        """
         with _connect(self._db_path) as conn:
-            conn.execute(
-                "UPDATE consultations SET status = ?, error_message = ? "
-                "WHERE id = ? AND status = ?",
-                (
-                    ConsultationStatus.FAILED.value,
-                    message,
-                    consultation_id,
-                    ConsultationStatus.EXTRACTING.value,
-                ),
+            self._transition(
+                conn,
+                consultation_id,
+                from_status=ConsultationStatus.EXTRACTING,
+                to_status=ConsultationStatus.FAILED,
+                action="标记初稿生成失败",
+                error_message=message,
+                required=False,
             )
 
     def delete_consultation(self, consultation_id: str) -> str | None:
