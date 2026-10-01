@@ -26,12 +26,34 @@ def sample_segments() -> list[TranscriptSegmentWithId]:
     ]
 
 
+#: 门(急)诊病历标准顺序的 8 字段（期望值独立手写自病历模板定义，非代码派生）。
+#: 本钉子守"契约文件被手改坏"（ADR-0008：title/x-field-order/x-empty-field-label
+#: 是模板的唯一源）；"构建逻辑读漏"由 test_template.py 分工守护。
+_EXPECTED_FIELDS: tuple[tuple[str, str], ...] = (
+    ("chief_complaint", "主诉"),
+    ("present_illness", "现病史"),
+    ("past_history", "既往史"),
+    ("allergy_history", "过敏史"),
+    ("physical_examination", "查体"),
+    ("auxiliary_examination", "辅助检查"),
+    ("diagnosis", "诊断"),
+    ("treatment_plan", "处理意见"),
+)
+
+
 def test_schema_pins_eight_medical_record_fields():
     schema = load_draft_schema()
 
     assert schema["type"] == "object"
     assert set(schema["required"]) == set(DRAFT_FIELD_KEYS)
     assert set(schema["properties"]) == set(DRAFT_FIELD_KEYS)
+    # 中文名（模板标签）钉在每字段 title 上
+    for key, label in _EXPECTED_FIELDS:
+        assert schema["properties"][key]["title"] == label
+    # 展示顺序钉 x-field-order：按序断言而非集合比较，顺序错乱必须红
+    assert schema["x-field-order"] == [key for key, _ in _EXPECTED_FIELDS]
+    # 空值文案（GLOSSARY"对话未提及"）钉在 x-empty-field-label
+    assert schema["x-empty-field-label"] == "对话未提及"
 
 
 def test_schema_allows_null_for_unmentioned_field():
