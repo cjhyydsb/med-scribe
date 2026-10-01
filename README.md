@@ -23,3 +23,43 @@
 - `/to-spec` — 生成规格文档
 - `/to-tickets` — 拆分为 GitHub issues
 - `/triage` — issue 分诊
+
+## 本地运行
+
+技术栈：后端 Python FastAPI + SQLite + 本地文件存储（`backend/`），前端 React + Vite（`frontend/`）。全部数据保存在本机（`backend/data/`），无外部服务。
+
+### 一键启动（Windows）
+
+双击或执行根目录的 `start.bat`：首次运行会自动创建后端虚拟环境、安装前后端依赖，然后启动后端（http://127.0.0.1:8000）与前端（http://localhost:5173），并打开浏览器。
+
+### 手动启动
+
+后端：
+
+```bash
+cd backend
+python -m venv .venv                # 首次
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+前端（另开一个终端）：
+
+```bash
+cd frontend
+npm install                         # 首次
+npm run dev                         # http://localhost:5173，/api 代理到后端 8000
+```
+
+## 运行测试
+
+测试主缝为后端 HTTP API（FastAPI TestClient），通过端口注入假 Transcriber，不依赖任何本地模型：
+
+```bash
+cd backend
+.venv\Scripts\python -m pytest
+```
+
+## 当前状态（T1 行走骨架）
+
+已打通：上传问诊录音（mp3/m4a/wav）→ 校验落盘 → 创建问诊 → 异步转写任务 → 前端轮询 → 列表页/详情页展示转写分段。当前转写使用**假 Transcriber**（固定返回示例分段，见 `backend/app/fake_transcriber.py`）；真实 FunASR 转写在后续票替换同一 `Transcriber` 端口（`backend/app/transcription.py`）。

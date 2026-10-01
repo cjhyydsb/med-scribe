@@ -22,3 +22,8 @@ Thumbs.db
 
 # scratch
 .scratch/
+
+# local data (SQLite db + uploaded audio)
+backend/data/
+*.db
+*.sqlite3
