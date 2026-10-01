@@ -6,7 +6,7 @@ from typing import Literal, Protocol
 
 #: 说话人词表（GLOSSARY.md"说话人（Speaker）"条目）：转写分段的全部合法取值。
 #: 前端 Speaker union 与 SPEAKER_CLASS 查表以本词表为源，改值须同步。
-SPEAKERS: tuple[str, ...] = ("医生", "患者", "其他")
+SPEAKERS: tuple[Speaker, ...] = ("医生", "患者", "其他")
 
 #: 说话人类型：取值即 SPEAKERS。写入边界在真实 ASR 接入处，DB 不加 CHECK 约束。
 Speaker = Literal["医生", "患者", "其他"]

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://med-scribe.local/contracts/draft.schema.json",
   "title": "病历初稿抽取输出契约（Extractor Output）",
-  "description": "Extractor 端口（backend/app/extraction.py）的输出契约：转写分段 → 病历 8 字段初稿。每个字段要么是 null（对话未提及，ADR-0004 禁止编造），要么是 {text, anchor_segment_ids}，锚点必须指向真实存在的转写分段 ID。真实 LLM 接入方（如 Ollama structured output）按此契约实现即可替换假件；在 Ollama format 中使用时可将 $defs 内联展开。",
+  "description": "Extractor 端口（backend/app/extraction.py）的输出契约：转写分段 → 病历 8 字段初稿。每个字段要么是 null（对话未提及，ADR-0004 禁止编造），要么是 {text, anchor_segment_ids}，锚点必须指向真实存在的转写分段 ID。真实 LLM 接入方（如 Ollama structured output）按此契约实现即可替换假件；在 Ollama format 中使用时可将 $defs 内联展开。顶层 x- 前缀键（x-field-order 展示顺序、x-empty-field-label 空值文案）是模板展示元数据，JSON Schema 校验与 Ollama format 均忽略之；各属性的 title 是字段中文名的唯一 canonical 位置，description 仅为人读冗余。",
   "type": "object",
   "properties": {
     "chief_complaint": { "$ref": "#/$defs/draft_field", "title": "主诉", "description": "主诉" },
