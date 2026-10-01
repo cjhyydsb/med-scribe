@@ -2,10 +2,10 @@
 
 本文面向要把**假实现**替换为**真实模型**（FunASR 转写 / Ollama 抽取）的使用者：两个端口的接口签名、注入点、输出契约与红线、替换步骤清单。**真实模型的安装、配置与测试由使用者自行完成**，不在本仓库交付范围内（本仓库只保证假件模式下全流程可用、端口契约稳定）。
 
-配套速查笔记（在仓库外，随实现环境提供，覆盖"怎么用"的 API 细节）：
+配套速查笔记（已收录进仓库，覆盖"怎么用"的 API 细节）：
 
-- `C:\Users\Ards_diFfe\Desktop\code\.med-scribe-impl-notes\funasr-usage.md` — FunASR：模型别名→完整 ID 映射、`AutoModel` 完整调用代码（VAD/热词 ASR/标点/CAM++ 分离）、hotword 参数、输出结构（`sentence_info` 与 `spk`）、Windows pip 安装顺序与常见报错、模型离线预置、GPU/CPU 切换。
-- `C:\Users\Ards_diFfe\Desktop\code\.med-scribe-impl-notes\ollama-structured-output.md` — Ollama 结构化输出：版本要求（`format`=JSON Schema 需服务端 ≥v0.5.0，`think` 参数需 ≥v0.9.0）、`format=schema` 用法、Python `ollama` 库写法、qwen3 关闭 thinking 的三种方法、`think`+`format` 组合 bug 的规避顺序、few-shot 提示组合写法。
+- [docs/research/funasr-usage.md](research/funasr-usage.md) — FunASR：模型别名→完整 ID 映射、`AutoModel` 完整调用代码（VAD/热词 ASR/标点/CAM++ 分离）、hotword 参数、输出结构（`sentence_info` 与 `spk`）、Windows pip 安装顺序与常见报错、模型离线预置、GPU/CPU 切换。
+- [docs/research/ollama-structured-output.md](research/ollama-structured-output.md) — Ollama 结构化输出：版本要求（`format`=JSON Schema 需服务端 ≥v0.5.0，`think` 参数需 ≥v0.9.0）、`format=schema` 用法、Python `ollama` 库写法、qwen3 关闭 thinking 的三种方法、`think`+`format` 组合 bug 的规避顺序、few-shot 提示组合写法。
 
 选型依据见 [docs/adr/0005-asr-funasr-paraformer-cam-pp.md](adr/0005-asr-funasr-paraformer-cam-pp.md) 与 [docs/adr/0006-llm-dual-track.md](adr/0006-llm-dual-track.md)。
 
@@ -92,6 +92,8 @@ class Extractor(Protocol):
 运行时双重校验（`ConsultationService._check_draft`）：先按此 schema 校验 payload，再校验每个锚点 id 是否存在于本问诊的转写分段中；**任一违规 → 整个问诊落 `failed`**（错误消息 `初稿生成失败：…`）。真实现必须在返回前把模型输出的锚点过滤/映射到输入分段真实携带的 id。
 
 假实现 `backend/app/fake_extractor.py`：确定性关键词规则（按说话人+关键词命中生成固定样例文本，锚点取命中分段），未命中输出 `None`，测试可完全预测。
+
+> **红线提醒**：假 Extractor 的字段文本是固定样例、**不源自转写内容**——真实实现输出的字段文本必须**只来自转写分段本身的措辞**（改写/摘要可以，凭医学常识补足不可以），对话未提及一律输出 `null`（ADR-0004 禁编造）。
 
 ### 替换为 Ollama 真实现的步骤清单
 

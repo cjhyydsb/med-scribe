@@ -151,6 +151,27 @@ def test_patient_info_unknown_consultation_404(make_client):
         assert resp.json()["detail"] == "问诊不存在"
 
 
+def test_patient_info_locked_after_finalize(make_client):
+    """定稿后患者信息随定稿锁定（会进入导出 PDF），不可再修改 → 409。"""
+    with make_client() as client:
+        cid = upload_and_wait_draft(client)
+        client.put(
+            f"/api/consultations/{cid}/patient",
+            json={"name": "张三", "gender": "男", "age": "35"},
+        )
+        assert client.post(f"/api/consultations/{cid}/finalize").status_code == 200
+
+        resp = client.put(
+            f"/api/consultations/{cid}/patient",
+            json={"name": "李四", "gender": "女", "age": "28"},
+        )
+
+        assert resp.status_code == 409
+        assert "定稿" in resp.json()["detail"]
+        # 定稿内容不受影响，患者信息保持定稿前的值
+        assert detail(client, cid)["patient"] == {"name": "张三", "gender": "男", "age": "35"}
+
+
 def test_full_chain_edit_save_edit_again_finalize_and_diff(make_client):
     """完整链路：编辑 → 保存 → 再编辑 → 定稿 → 差异（ticket #5 验收主路径）。"""
     with make_client() as client:

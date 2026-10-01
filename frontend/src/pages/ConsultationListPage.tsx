@@ -2,15 +2,15 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { deleteConsultation, listConsultations } from "../api";
+import {
+  confirmDeleteConsultation,
+  errorMessage,
+  formatTime,
+  isActiveStatus,
+} from "../lib/consultations";
 import StatusBadge from "../components/StatusBadge";
 import UploadForm from "../components/UploadForm";
 import type { ConsultationSummary } from "../types";
-
-function formatTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString("zh-CN", { hour12: false });
-}
 
 export default function ConsultationListPage() {
   const [items, setItems] = useState<ConsultationSummary[] | null>(null);
@@ -21,7 +21,7 @@ export default function ConsultationListPage() {
       setItems(await listConsultations());
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "加载问诊列表失败");
+      setError(errorMessage(err, "加载问诊列表失败"));
     }
   }, []);
 
@@ -31,21 +31,19 @@ export default function ConsultationListPage() {
 
   const handleDelete = useCallback(
     async (item: ConsultationSummary) => {
-      const confirmed = window.confirm(`确定要删除「${item.audio_file_name}」吗？删除后音频与转写记录将无法恢复。`);
-      if (!confirmed) return;
+      if (!confirmDeleteConsultation(item.audio_file_name)) return;
       try {
         await deleteConsultation(item.id);
         await refresh();
       } catch (err) {
-        setError(err instanceof Error ? err.message : "删除问诊失败");
+        setError(errorMessage(err, "删除问诊失败"));
       }
     },
     [refresh],
   );
 
   // 有进行中的问诊（转写或初稿生成中）时定时刷新列表
-  const ACTIVE_STATUSES = new Set(["pending", "transcribing", "transcribed", "extracting"]);
-  const hasActive = items?.some((item) => ACTIVE_STATUSES.has(item.status)) ?? false;
+  const hasActive = items?.some((item) => isActiveStatus(item.status)) ?? false;
   useEffect(() => {
     if (!hasActive) return;
     const timer = setInterval(() => void refresh(), 2000);

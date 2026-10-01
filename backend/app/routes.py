@@ -69,7 +69,7 @@ def edit_draft_field(
 
 @api_router.put("/consultations/{consultation_id}/patient")
 def update_patient(consultation_id: str, body: PatientInfoRequest, request: Request):
-    """手填患者姓名/性别/年龄（问诊级元数据，随病历保存）。"""
+    """手填患者姓名/性别/年龄（问诊级元数据，随病历保存；定稿后锁定）。"""
     try:
         patient = request.app.state.service.update_patient_info(
             consultation_id,
@@ -79,6 +79,8 @@ def update_patient(consultation_id: str, body: PatientInfoRequest, request: Requ
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="问诊不存在")
+    except InvalidStatusError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     return patient
 
 

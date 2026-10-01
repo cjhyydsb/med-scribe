@@ -6,12 +6,15 @@ interface PatientInfoFormProps {
   patient: PatientInfo;
   /** 整体保存患者信息，返回保存后的值。 */
   onSave: (patient: PatientInfo) => Promise<PatientInfo>;
+  /** 定稿后锁定（患者信息随定稿进入导出 PDF，不可再改）。 */
+  disabled?: boolean;
 }
 
 /**
  * 患者信息编辑区：姓名/性别/年龄为手填的问诊级元数据，随病历保存（不参与抽取）。
+ * 定稿后 disabled：输入与保存按钮全部禁用。
  */
-export default function PatientInfoForm({ patient, onSave }: PatientInfoFormProps) {
+export default function PatientInfoForm({ patient, onSave, disabled = false }: PatientInfoFormProps) {
   const [form, setForm] = useState<PatientInfo>(patient);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -68,6 +71,7 @@ export default function PatientInfoForm({ patient, onSave }: PatientInfoFormProp
             className="patient-input"
             placeholder="手填患者姓名"
             value={form.name ?? ""}
+            disabled={disabled}
             onChange={(e) => setForm((cur) => ({ ...cur, name: e.target.value }))}
           />
         </label>
@@ -76,6 +80,7 @@ export default function PatientInfoForm({ patient, onSave }: PatientInfoFormProp
           <select
             className="patient-input"
             value={form.gender ?? ""}
+            disabled={disabled}
             onChange={(e) => setForm((cur) => ({ ...cur, gender: e.target.value || null }))}
           >
             <option value="">未填写</option>
@@ -89,18 +94,20 @@ export default function PatientInfoForm({ patient, onSave }: PatientInfoFormProp
             className="patient-input"
             placeholder="如 35 或 8个月"
             value={form.age ?? ""}
+            disabled={disabled}
             onChange={(e) => setForm((cur) => ({ ...cur, age: e.target.value }))}
           />
         </label>
         <button
           type="button"
           className="draft-save"
-          disabled={!dirty || saving}
+          disabled={!dirty || saving || disabled}
           onClick={() => void handleSave()}
         >
           {saving ? "保存中…" : "保存患者信息"}
         </button>
         {saved && !dirty && <span className="draft-saved">已保存</span>}
+        {disabled && <span className="muted">已定稿，患者信息随定稿锁定</span>}
       </div>
       {error && <p className="error-text">{error}</p>}
     </div>
