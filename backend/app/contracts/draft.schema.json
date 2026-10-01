@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://med-scribe.local/contracts/draft.schema.json",
+  "title": "病历初稿抽取输出契约（Extractor Output）",
+  "description": "Extractor 端口（backend/app/extraction.py）的输出契约：转写分段 → 病历 8 字段初稿。每个字段要么是 null（对话未提及，ADR-0004 禁止编造），要么是 {text, anchor_segment_ids}，锚点必须指向真实存在的转写分段 ID。真实 LLM 接入方（如 Ollama structured output）按此契约实现即可替换假件；在 Ollama format 中使用时可将 $defs 内联展开。",
+  "type": "object",
+  "properties": {
+    "chief_complaint": { "$ref": "#/$defs/draft_field", "description": "主诉" },
+    "present_illness": { "$ref": "#/$defs/draft_field", "description": "现病史" },
+    "past_history": { "$ref": "#/$defs/draft_field", "description": "既往史" },
+    "allergy_history": { "$ref": "#/$defs/draft_field", "description": "过敏史" },
+    "physical_examination": { "$ref": "#/$defs/draft_field", "description": "查体" },
+    "auxiliary_examination": { "$ref": "#/$defs/draft_field", "description": "辅助检查" },
+    "diagnosis": { "$ref": "#/$defs/draft_field", "description": "诊断" },
+    "treatment_plan": { "$ref": "#/$defs/draft_field", "description": "处理意见" }
+  },
+  "required": [
+    "chief_complaint",
+    "present_illness",
+    "past_history",
+    "allergy_history",
+    "physical_examination",
+    "auxiliary_examination",
+    "diagnosis",
+    "treatment_plan"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "draft_field": {
+      "oneOf": [
+        { "type": "null", "description": "对话未提及：字段留空，界面显示\"对话未提及\"" },
+        {
+          "type": "object",
+          "description": "非空字段值：文本 + 支持它的转写分段锚点",
+          "properties": {
+            "text": { "type": "string", "minLength": 1, "description": "字段文本" },
+            "anchor_segment_ids": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 1 },
+              "minItems": 1,
+              "uniqueItems": true,
+              "description": "锚点：支持该字段值的转写分段 ID（transcript_segments.id）"
+            }
+          },
+          "required": ["text", "anchor_segment_ids"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

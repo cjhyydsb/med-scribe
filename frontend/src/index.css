@@ -1,0 +1,504 @@
+:root {
+  --text: #333;
+  --muted: #777;
+  --bg: #f5f6f8;
+  --card-bg: #fff;
+  --border: #e2e4e8;
+  --primary: #2563eb;
+  --danger: #dc2626;
+  font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  color: var(--text);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+}
+
+.page {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 24px 16px 64px;
+}
+
+h1 {
+  font-size: 1.5rem;
+}
+
+h2 {
+  font-size: 1.15rem;
+  margin-top: 28px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.error-text {
+  color: var(--danger);
+  margin: 8px 0;
+}
+
+/* 上传卡片 */
+.upload-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin: 16px 0 24px;
+}
+
+.upload-label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+.upload-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+button {
+  background: var(--primary);
+  border: none;
+  color: #fff;
+  padding: 8px 18px;
+  border-radius: 6px;
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+button:disabled {
+  background: #9db4f5;
+  cursor: not-allowed;
+}
+
+/* 列表 */
+.consultation-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.consultation-table th,
+.consultation-table td {
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.95rem;
+}
+
+.consultation-table th {
+  background: #fafbfc;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.consultation-table tr:last-child td {
+  border-bottom: none;
+}
+
+/* 状态徽标 */
+.status-badge {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.status-pending {
+  background: #f1f2f4;
+  color: #555;
+}
+
+.status-transcribing {
+  background: #e8f0fe;
+  color: #1d4ed8;
+}
+
+.status-transcribed {
+  background: #e6f6ec;
+  color: #15803d;
+}
+
+.status-extracting {
+  background: #fef3e2;
+  color: #b45309;
+}
+
+.status-draft_ready {
+  background: #e6f6ec;
+  color: #15803d;
+}
+
+.status-finalized {
+  background: #ece6f9;
+  color: #6d28d9;
+}
+
+.status-failed {
+  background: #fdeaea;
+  color: #b91c1c;
+}
+
+/* 详情页 */
+.back-link {
+  color: var(--primary);
+  text-decoration: none;
+}
+
+/* 文字按钮（删除等危险操作入口） */
+button.link-button {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #b91c1c;
+  text-decoration: underline;
+  font-size: inherit;
+}
+
+button.link-button:disabled {
+  background: none;
+  color: #d9a0a0;
+  cursor: not-allowed;
+}
+
+.consultation-table td .link-button {
+  margin-left: 12px;
+}
+
+.detail-header h1 {
+  margin-bottom: 4px;
+}
+
+.detail-meta {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  color: var(--muted);
+}
+
+.segment-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.segment {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin-bottom: 10px;
+}
+
+.segment-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.segment-time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.85rem;
+}
+
+.segment-text {
+  margin: 0;
+  line-height: 1.6;
+}
+
+.speaker-tag {
+  display: inline-block;
+  padding: 1px 10px;
+  border-radius: 4px;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.speaker-医生 {
+  background: #e8f0fe;
+  color: #1d4ed8;
+}
+
+.speaker-患者 {
+  background: #e6f6ec;
+  color: #15803d;
+}
+
+.speaker-其他 {
+  background: #f1f2f4;
+  color: #555;
+}
+
+/* 病历初稿表单 */
+.draft-hint {
+  margin: 4px 0 12px;
+  font-size: 0.9rem;
+}
+
+.draft-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.draft-table th,
+.draft-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.95rem;
+  line-height: 1.6;
+}
+
+.draft-table tr:last-child th,
+.draft-table tr:last-child td {
+  border-bottom: none;
+}
+
+.draft-table th {
+  width: 96px;
+  background: #fafbfc;
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+button.draft-value {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text);
+  font-size: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--primary);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 4px;
+}
+
+button.draft-value:hover,
+button.draft-value.draft-value-active {
+  color: var(--primary);
+}
+
+/* 锚点跳转入口（“N 处转写依据”）：表现为内联链接 */
+button.draft-anchor-count {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+button.draft-anchor-count:hover,
+button.draft-anchor-count.draft-anchor-active {
+  color: var(--primary);
+}
+
+.draft-final-text {
+  margin: 0;
+}
+
+.draft-empty {
+  color: var(--muted);
+}
+
+/* 字段级编辑 */
+.draft-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.draft-input {
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  line-height: 1.6;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  resize: vertical;
+  background: #fff;
+}
+
+.draft-input:focus {
+  outline: 2px solid rgba(37, 99, 235, 0.35);
+  border-color: var(--primary);
+}
+
+.draft-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+button.draft-save {
+  padding: 3px 12px;
+  font-size: 0.85rem;
+}
+
+.draft-dirty {
+  color: #b45309;
+  font-size: 0.82rem;
+}
+
+.draft-saved {
+  color: #15803d;
+  font-size: 0.82rem;
+}
+
+/* 患者信息编辑区 */
+.patient-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+
+.patient-row {
+  display: flex;
+  gap: 16px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.patient-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.patient-input {
+  font: inherit;
+  color: var(--text);
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  min-width: 140px;
+}
+
+.patient-input:focus {
+  outline: 2px solid rgba(37, 99, 235, 0.35);
+  border-color: var(--primary);
+}
+
+/* 保存定稿 */
+.finalize-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
+button.finalize-button {
+  background: #16a34a;
+  padding: 10px 26px;
+  font-size: 1rem;
+}
+
+button.finalize-button:disabled {
+  background: #9dcfab;
+}
+
+/* 定稿后操作：导出 PDF / 查看差异 */
+.finalized-actions {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+a.export-pdf-link {
+  background: #16a34a;
+  color: #fff;
+  padding: 8px 18px;
+  border-radius: 6px;
+  font-size: 0.95rem;
+  text-decoration: none;
+}
+
+a.export-pdf-link:hover {
+  background: #15803d;
+}
+
+.diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  margin-top: 10px;
+}
+
+.diff-table th,
+.diff-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.95rem;
+  line-height: 1.6;
+}
+
+.diff-table tr:last-child th,
+.diff-table tr:last-child td {
+  border-bottom: none;
+}
+
+.diff-table thead th {
+  background: #fafbfc;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.diff-table th[scope="row"] {
+  width: 96px;
+  background: #fafbfc;
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.diff-before {
+  color: var(--muted);
+}
+
+.diff-after {
+  color: #15803d;
+}
+
+/* 锚点跳转高亮的转写分段 */
+.segment-highlight {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.25);
+  background: #f3f7ff;
+  transition: box-shadow 0.2s ease, background 0.2s ease;
+}
