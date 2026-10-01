@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+from app.transcription import Speaker
+
 #: 病历初稿的 8 个字段键（顺序即表单展示顺序）。
 #: 对应中文名：主诉/现病史/既往史/过敏史/查体/辅助检查/诊断/处理意见。
 DRAFT_FIELD_KEYS: tuple[str, ...] = (
@@ -22,7 +24,7 @@ class TranscriptSegmentWithId:
     """带数据库分段 ID 的转写分段：Extractor 的输入单位。"""
 
     id: int
-    speaker: str  # 说话人：医生 / 患者 / 其他
+    speaker: Speaker
     start_ms: int
     end_ms: int
     text: str
