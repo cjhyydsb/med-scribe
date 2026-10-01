@@ -229,17 +229,17 @@ button.link-button:disabled {
   font-weight: 600;
 }
 
-.speaker-医生 {
+.speaker-doctor {
   background: #e8f0fe;
   color: #1d4ed8;
 }
 
-.speaker-患者 {
+.speaker-patient {
   background: #e6f6ec;
   color: #15803d;
 }
 
-.speaker-其他 {
+.speaker-other {
   background: #f1f2f4;
   color: #555;
 }

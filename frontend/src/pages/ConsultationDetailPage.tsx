@@ -20,7 +20,7 @@ import {
   formatTime,
   isActiveStatus,
 } from "../lib/consultations";
-import type { ConsultationDetail, DraftFieldValue, TranscriptSegment } from "../types";
+import type { ConsultationDetail, DraftFieldValue, Speaker, TranscriptSegment } from "../types";
 import type { DiffResult } from "../types";
 import type { DraftFieldKey, PatientInfo } from "../types";
 
@@ -31,6 +31,13 @@ function formatMs(ms: number): string {
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
+/** 说话人 → 标签 CSS 类名（源：types.ts 的 Speaker union，缺键 = tsc 编译报错）。 */
+const SPEAKER_CLASS: Record<Speaker, string> = {
+  "医生": "speaker-doctor",
+  "患者": "speaker-patient",
+  "其他": "speaker-other",
+};
+
 function SegmentRow({ segment, highlighted }: { segment: TranscriptSegment; highlighted: boolean }) {
   return (
     <li
@@ -38,7 +45,7 @@ function SegmentRow({ segment, highlighted }: { segment: TranscriptSegment; high
       className={`segment${highlighted ? " segment-highlight" : ""}`}
     >
       <div className="segment-meta">
-        <span className={`speaker-tag speaker-${segment.speaker}`}>{segment.speaker}</span>
+        <span className={`speaker-tag ${SPEAKER_CLASS[segment.speaker]}`}>{segment.speaker}</span>
         <span className="segment-time">
           {formatMs(segment.start_ms)} – {formatMs(segment.end_ms)}
         </span>
