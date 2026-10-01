@@ -274,6 +274,32 @@ def test_delete_keeps_other_consultations(make_client, tmp_path):
     assert remaining[0].startswith(keep["id"])
 
 
+def test_delete_while_transcribing_stays_deleted(make_client, tmp_path):
+    """转写进行中删除问诊：后台任务结束后不复活任何记录或文件。"""
+    transcriber = GatedTranscriber()
+    with make_client(transcriber) as client:
+        upload = client.post(
+            "/api/consultations",
+            files={"file": ("问诊.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        cid = upload["id"]
+        wait_for_status(client, cid, {"transcribing"})
+        assert transcriber.entered.wait(timeout=5)
+
+        assert client.delete(f"/api/consultations/{cid}").status_code == 204
+
+        transcriber.release.set()
+    # with 块退出触发 lifespan 关闭线程池，此时后台任务已结束
+
+    conn = sqlite3.connect(tmp_path / "med-scribe-test.db")
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM consultations").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM transcript_segments").fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert list((tmp_path / "audio").iterdir()) == []
+
+
 def test_list_shows_history_newest_first(make_client):
     with make_client() as client:
         first = client.post(
