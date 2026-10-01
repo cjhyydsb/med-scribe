@@ -143,6 +143,26 @@ button:disabled {
   text-decoration: none;
 }
 
+/* 文字按钮（删除等危险操作入口） */
+button.link-button {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #b91c1c;
+  text-decoration: underline;
+  font-size: inherit;
+}
+
+button.link-button:disabled {
+  background: none;
+  color: #d9a0a0;
+  cursor: not-allowed;
+}
+
+.consultation-table td .link-button {
+  margin-left: 12px;
+}
+
 .detail-header h1 {
   margin-bottom: 4px;
 }
