@@ -14,24 +14,21 @@ import DiffView from "../components/DiffView";
 import DraftForm from "../components/DraftForm";
 import PatientInfoForm from "../components/PatientInfoForm";
 import StatusBadge from "../components/StatusBadge";
+import {
+  confirmDeleteConsultation,
+  errorMessage,
+  formatTime,
+  isActiveStatus,
+} from "../lib/consultations";
 import type { ConsultationDetail, DraftFieldValue, TranscriptSegment } from "../types";
 import type { DiffResult } from "../types";
 import type { DraftFieldKey, PatientInfo } from "../types";
-
-/** 仍需轮询的状态：初稿就绪、已定稿或失败后停止。 */
-const POLLING_STATUSES = new Set(["pending", "transcribing", "transcribed", "extracting"]);
 
 function formatMs(ms: number): string {
   const totalSeconds = Math.floor(ms / 1000);
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
-}
-
-function formatTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString("zh-CN", { hour12: false });
 }
 
 function SegmentRow({ segment, highlighted }: { segment: TranscriptSegment; highlighted: boolean }) {
@@ -65,17 +62,14 @@ export default function ConsultationDetailPage() {
 
   const handleDelete = async () => {
     if (!detail) return;
-    const confirmed = window.confirm(
-      `确定要删除「${detail.audio_file_name}」吗？删除后音频与转写记录将无法恢复。`,
-    );
-    if (!confirmed) return;
+    if (!confirmDeleteConsultation(detail.audio_file_name)) return;
     setDeleting(true);
     try {
       await deleteConsultation(detail.id);
       navigate("/");
     } catch (err) {
       setDeleting(false);
-      setError(err instanceof Error ? err.message : "删除问诊失败");
+      setError(errorMessage(err, "删除问诊失败"));
     }
   };
 
@@ -114,7 +108,7 @@ export default function ConsultationDetailPage() {
     try {
       setDetail(await finalizeConsultation(detail.id));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存定稿失败");
+      setError(errorMessage(err, "保存定稿失败"));
     } finally {
       setFinalizing(false);
     }
@@ -130,7 +124,7 @@ export default function ConsultationDetailPage() {
       setDiff(await getDiff(id!));
       setDiffOpen(true);
     } catch (err) {
-      setDiffError(err instanceof Error ? err.message : "加载差异失败");
+      setDiffError(errorMessage(err, "加载差异失败"));
     }
   };
 
@@ -145,12 +139,13 @@ export default function ConsultationDetailPage() {
         if (disposed) return;
         setDetail(next);
         setError(null);
-        if (POLLING_STATUSES.has(next.status)) {
+        // 仍在处理中的问诊继续轮询：初稿就绪、已定稿或失败后停止。
+        if (isActiveStatus(next.status)) {
           timer = setTimeout(() => void poll(), 1000);
         }
       } catch (err) {
         if (disposed) return;
-        setError(err instanceof Error ? err.message : "加载问诊详情失败");
+        setError(errorMessage(err, "加载问诊详情失败"));
         timer = setTimeout(() => void poll(), 2000);
       }
     }
