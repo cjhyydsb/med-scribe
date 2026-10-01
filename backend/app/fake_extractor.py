@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from app.extraction import DRAFT_FIELD_KEYS, Draft, DraftFieldValue, TranscriptSegmentWithId
+from app.extraction import Draft, DraftFieldValue, TranscriptSegmentWithId
+from app.template import DRAFT_FIELD_KEYS
 
 # 每字段的确定性规则：(允许的说话人, [(关键词组, 固定样例内容), ...])
 # 规则按序匹配：第一条有分段命中的规则生效，锚点为命中该规则关键词的分段 ID。

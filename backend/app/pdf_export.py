@@ -6,7 +6,8 @@ PDF 内嵌字体子集，离线可用（不下载任何云资源）。
 
 版式：通用门诊病历——页眉机构名占位、患者信息区（姓名/性别/年龄，未填显示
 "未填写"）、8 字段按门(急)诊病历标准顺序（每字段标签加粗 + 内容，空字段显示
-"对话未提及"，与界面一致）、落款日期（问诊建档日期）。
+"对话未提及"，与界面一致；字段顺序/标签/空值文案均取自模板 module，契约唯一源）、
+落款日期（问诊建档日期）。
 """
 
 from __future__ import annotations
@@ -25,22 +26,10 @@ from reportlab.pdfbase.pdfmetrics import registerFontFamily
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer
 
-from app.extraction import DRAFT_FIELD_KEYS
+from app.template import EMPTY_FIELD_LABEL, TEMPLATE_FIELDS
 
 #: 机构名占位（单诊所试点，尚未接入机构配置）。
 ORG_PLACEHOLDER = "××诊所"
-
-#: 8 字段键 → 中文名（顺序即 DRAFT_FIELD_KEYS，门(急)诊病历标准顺序）。
-FIELD_LABELS: dict[str, str] = {
-    "chief_complaint": "主诉",
-    "present_illness": "现病史",
-    "past_history": "既往史",
-    "allergy_history": "过敏史",
-    "physical_examination": "查体",
-    "auxiliary_examination": "辅助检查",
-    "diagnosis": "诊断",
-    "treatment_plan": "处理意见",
-}
 
 #: 常规/加粗字体候选（路径, ttc 子字体索引；ttf 为 None），按序取第一个存在的。
 _FONT_DIRS = (
@@ -153,11 +142,10 @@ def render_medical_record_pdf(record: dict) -> bytes:
         Spacer(1, 4 * mm),
     ]
     final = record["final"] or {}
-    for key in DRAFT_FIELD_KEYS:
-        label = FIELD_LABELS[key]
-        value = final.get(key)
-        content = value["text"] if value is not None else "对话未提及"
-        story.append(Paragraph(f"<b>{label}：</b>{content}", field_style))
+    for field in TEMPLATE_FIELDS:
+        value = final.get(field.key)
+        content = value["text"] if value is not None else EMPTY_FIELD_LABEL
+        story.append(Paragraph(f"<b>{field.label}：</b>{content}", field_style))
         story.append(Spacer(1, 3 * mm))
     story.append(Spacer(1, 6 * mm))
     story.append(Paragraph(f"日期：{_format_date(record['created_at'])}", date_style))
