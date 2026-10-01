@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 
 import {
   deleteConsultation,
+  exportPdfUrl,
   finalizeConsultation,
   getConsultation,
   getDiff,
@@ -249,7 +250,10 @@ export default function ConsultationDetailPage() {
                 highlightedIds={highlightedIds}
                 onHighlight={handleHighlight}
               />
-              <div className="diff-entry">
+              <div className="finalized-actions">
+                <a className="export-pdf-link" href={exportPdfUrl(detail.id)}>
+                  导出 PDF
+                </a>
                 <button type="button" onClick={() => void handleToggleDiff()}>
                   {diffOpen ? "收起差异" : "查看与初稿的差异"}
                 </button>

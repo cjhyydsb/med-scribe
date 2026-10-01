@@ -426,12 +426,26 @@ button.finalize-button:disabled {
   background: #9dcfab;
 }
 
-/* 初稿/定稿差异 */
-.diff-entry {
+/* 定稿后操作：导出 PDF / 查看差异 */
+.finalized-actions {
   margin-top: 14px;
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-wrap: wrap;
+}
+
+a.export-pdf-link {
+  background: #16a34a;
+  color: #fff;
+  padding: 8px 18px;
+  border-radius: 6px;
+  font-size: 0.95rem;
+  text-decoration: none;
+}
+
+a.export-pdf-link:hover {
+  background: #15803d;
 }
 
 .diff-table {
