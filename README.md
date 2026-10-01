@@ -53,13 +53,20 @@ npm run dev                         # http://localhost:5173，/api 代理到后�
 
 ## 运行测试
 
-测试主缝为后端 HTTP API（FastAPI TestClient），通过端口注入假 Transcriber，不依赖任何本地模型：
+测试主缝为后端 HTTP API（FastAPI TestClient），通过端口注入假 Transcriber 与假 Extractor，不依赖任何本地模型：
 
 ```bash
 cd backend
 .venv\Scripts\python -m pytest
 ```
 
-## 当前状态（T1 行走骨架）
+## 病历初稿抽取契约（Extractor 输出）
 
-已打通：上传问诊录音（mp3/m4a/wav）→ 校验落盘 → 创建问诊 → 异步转写任务 → 前端轮询 → 列表页/详情页展示转写分段。当前转写使用**假 Transcriber**（固定返回示例分段，见 `backend/app/fake_transcriber.py`）；真实 FunASR 转写在后续票替换同一 `Transcriber` 端口（`backend/app/transcription.py`）。
+- **端口**：`backend/app/extraction.py` 的 `Extractor`（`extract(带 ID 的转写分段列表) → Draft`），与 `Transcriber` 端口对称，经 `create_app(config, transcriber, extractor)` 注入（见 `backend/app/main.py`）。
+- **契约**：`backend/app/contracts/draft.schema.json`（JSON Schema，代码经 `app/contracts` 引用并校验）。初稿恒含 8 个病历字段（主诉/现病史/既往史/过敏史/查体/辅助检查/诊断/处理意见）；每个非空字段值为 `{text, anchor_segment_ids}`，锚点指向真实存在的转写分段 ID；对话未提及的字段输出 `null`（ADR-0004 禁止编造）。**真实 LLM 接入方（如 Ollama structured output）按此契约实现 Extractor 即可替换假件**；schema 使用本地 `$defs/$ref`，在 Ollama `format` 中使用时可内联展开。
+- **假实现**：`backend/app/fake_extractor.py`，按确定性关键词规则生成字段值与锚点，测试可完全预测。
+- **管线**：转写完成（transcribed）后自动进入抽取（extracting）→ 初稿就绪（draft_ready）；任一环节失败落 failed。初稿按字段落库于 `draft_fields` 表（每字段一行，含锚点 JSON），支撑后续编辑定稿的字段级保存。
+
+## 当前状态（T3 初稿生成）
+
+已打通：上传问诊录音（mp3/m4a/wav）→ 校验落盘 → 创建问诊 → 异步转写 → 自动抽取 → 前端轮询 → 详情页展示转写分段与病历初稿表单（点击非空字段值跳转并高亮对应转写分段，未提及字段显示"对话未提及"）。当前转写与抽取均为**假实现**（`backend/app/fake_transcriber.py`、`backend/app/fake_extractor.py`）；真实 FunASR 转写与 Ollama LLM 抽取在后续票替换同一端口。

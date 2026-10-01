@@ -11,7 +11,7 @@ from app.audio import save_audio
 from app.config import AppConfig
 from app.contracts import validate_draft_payload
 from app.db import Database
-from app.extraction import Extractor
+from app.extraction import Draft, Extractor, TranscriptSegmentWithId
 from app.transcription import Transcriber
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,7 @@ class ConsultationService:
             self._db.fail_extraction(consultation_id, f"初稿生成失败：{exc}")
 
     @staticmethod
-    def _check_draft(draft, segments) -> None:
+    def _check_draft(draft: Draft, segments: list[TranscriptSegmentWithId]) -> None:
         """红线校验：输出符合契约，且锚点指向真实存在的转写分段（ADR-0004）。"""
         validate_draft_payload(draft.to_payload())
         known_ids = {seg.id for seg in segments}
