@@ -199,8 +199,12 @@ export default function ConsultationDetailPage() {
 
           <section aria-label="患者信息">
             <h2>患者信息</h2>
-            <p className="muted draft-hint">姓名/性别/年龄为手填信息，随病历保存（不参与自动抽取）。</p>
-            <PatientInfoForm patient={detail.patient} onSave={handleSavePatient} />
+            <p className="muted draft-hint">姓名/性别/年龄为手填信息，随病历保存（不参与自动抽取），定稿后锁定。</p>
+            <PatientInfoForm
+              patient={detail.patient}
+              onSave={handleSavePatient}
+              disabled={detail.status === "finalized"}
+            />
           </section>
 
           {editable && (

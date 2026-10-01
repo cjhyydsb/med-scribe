@@ -344,13 +344,20 @@ class Database:
     def update_patient(
         self, consultation_id: str, *, name: str | None, gender: str | None, age: str | None
     ) -> dict:
-        """手填患者信息（问诊级元数据，不参与抽取，随病历保存）。"""
+        """手填患者信息（问诊级元数据，不参与抽取，随病历保存）。
+
+        定稿（finalized）后锁定：患者信息会进入导出 PDF，定稿后不可再改。
+        """
         with _connect(self._db_path) as conn:
             row = conn.execute(
-                "SELECT id FROM consultations WHERE id = ?", (consultation_id,)
+                "SELECT status FROM consultations WHERE id = ?", (consultation_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(consultation_id)
+            if row["status"] == ConsultationStatus.FINALIZED.value:
+                raise InvalidStatusError(
+                    f"问诊当前状态为 {row['status']}，修改患者信息仅在定稿前允许"
+                )
             conn.execute(
                 "UPDATE consultations SET patient_name = ?, patient_gender = ?, patient_age = ? "
                 "WHERE id = ?",
