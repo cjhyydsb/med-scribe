@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.consultation import ConsultationStatus
+from app.transcription import TranscriptSegment
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS consultations (
@@ -87,3 +88,58 @@ class Database:
                 "ORDER BY created_at DESC, rowid DESC"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def mark_transcribing(self, consultation_id: str) -> None:
+        """状态机流转：pending → transcribing（条件更新保证不重复流转）。"""
+        with _connect(self._db_path) as conn:
+            cur = conn.execute(
+                "UPDATE consultations SET status = ? WHERE id = ? AND status = ?",
+                (ConsultationStatus.TRANSCRIBING.value, consultation_id, ConsultationStatus.PENDING.value),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError(f"问诊 {consultation_id} 不处于 pending 状态，无法开始转写")
+
+    def finish_transcription(
+        self, consultation_id: str, segments: list[TranscriptSegment]
+    ) -> None:
+        """状态机流转：transcribing → transcribed，并落库转写分段（同一事务）。"""
+        rows = [
+            (
+                consultation_id,
+                idx,
+                seg.speaker,
+                seg.start_ms,
+                seg.end_ms,
+                seg.text,
+            )
+            for idx, seg in enumerate(segments)
+        ]
+        with _connect(self._db_path) as conn:
+            cur = conn.execute(
+                "UPDATE consultations SET status = ? WHERE id = ? AND status = ?",
+                (ConsultationStatus.TRANSCRIBED.value, consultation_id, ConsultationStatus.TRANSCRIBING.value),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError(f"问诊 {consultation_id} 不处于 transcribing 状态，无法完成转写")
+            conn.execute(
+                "DELETE FROM transcript_segments WHERE consultation_id = ?", (consultation_id,)
+            )
+            conn.executemany(
+                "INSERT INTO transcript_segments "
+                "(consultation_id, idx, speaker, start_ms, end_ms, text) VALUES (?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+
+    def fail_transcription(self, consultation_id: str, message: str) -> None:
+        """状态机流转：transcribing → failed，记录中文错误信息。"""
+        with _connect(self._db_path) as conn:
+            conn.execute(
+                "UPDATE consultations SET status = ?, error_message = ? "
+                "WHERE id = ? AND status = ?",
+                (
+                    ConsultationStatus.FAILED.value,
+                    message,
+                    consultation_id,
+                    ConsultationStatus.TRANSCRIBING.value,
+                ),
+            )

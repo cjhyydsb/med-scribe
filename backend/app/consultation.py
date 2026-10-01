@@ -10,11 +10,3 @@ class ConsultationStatus(str, Enum):
     TRANSCRIBING = "transcribing"
     TRANSCRIBED = "transcribed"
     FAILED = "failed"
-
-
-ALLOWED_TRANSITIONS: dict[ConsultationStatus, set[ConsultationStatus]] = {
-    ConsultationStatus.PENDING: {ConsultationStatus.TRANSCRIBING},
-    ConsultationStatus.TRANSCRIBING: {ConsultationStatus.TRANSCRIBED, ConsultationStatus.FAILED},
-    ConsultationStatus.TRANSCRIBED: set(),
-    ConsultationStatus.FAILED: set(),
-}

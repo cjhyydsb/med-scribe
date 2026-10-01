@@ -1,10 +1,47 @@
 from __future__ import annotations
 
 import io
+import threading
+import time
 import wave
 from pathlib import Path
 
 import pytest
+
+from app.transcription import TranscriptSegment
+
+
+def wait_for_status(client, consultation_id, statuses, timeout=5.0) -> dict:
+    """轮询问诊详情直到进入给定状态集合，超时则失败。"""
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        body = client.get(f"/api/consultations/{consultation_id}").json()
+        last = body["status"]
+        if last in statuses:
+            return body
+        time.sleep(0.02)
+    pytest.fail(f"等待问诊状态 {sorted(statuses)} 超时，最后状态为 {last}")
+
+
+class GatedTranscriber:
+    """测试假件：进入 transcribe 后阻塞，直到测试放行。"""
+
+    def __init__(self):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def transcribe(self, audio_path):
+        self.entered.set()
+        self.release.wait(timeout=10)
+        return [TranscriptSegment(speaker="医生", start_ms=0, end_ms=1500, text="测试转写")]
+
+
+class ExplodingTranscriber:
+    """测试假件：转写总是抛异常。"""
+
+    def transcribe(self, audio_path):
+        raise RuntimeError("模型加载失败")
 
 
 def wav_bytes(n_frames: int = 100) -> bytes:
@@ -115,3 +152,85 @@ def test_upload_without_file_returns_chinese_error(make_client):
 
     assert resp.status_code == 422
     assert "音频文件" in resp.json()["detail"]
+
+
+def test_transcribing_state_visible_before_completion(make_client):
+    transcriber = GatedTranscriber()
+    with make_client(transcriber) as client:
+        upload = client.post(
+            "/api/consultations",
+            files={"file": ("问诊.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        cid = upload["id"]
+
+        # 状态机进入 transcribing 并保持，直到假件放行
+        body = wait_for_status(client, cid, {"transcribing"})
+        assert transcriber.entered.wait(timeout=5)
+        still = client.get(f"/api/consultations/{cid}").json()
+        assert still["status"] == "transcribing"
+        assert still["segments"] == []
+
+        transcriber.release.set()
+        done = wait_for_status(client, cid, {"transcribed"})
+        assert done["status"] == "transcribed"
+        assert done["segments"] != []
+
+
+def test_upload_transcribes_to_segments(make_client):
+    with make_client() as client:
+        upload = client.post(
+            "/api/consultations",
+            files={"file": ("问诊.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        cid = upload["id"]
+
+        body = wait_for_status(client, cid, {"transcribed"})
+
+    segments = body["segments"]
+    assert len(segments) == 5
+    assert {seg["speaker"] for seg in segments} == {"医生", "患者", "其他"}
+    for seg in segments:
+        assert seg["start_ms"] <= seg["end_ms"]
+        assert seg["text"]
+    assert segments[0]["speaker"] == "医生"
+    assert segments[0]["text"] == "您好，请坐。今天哪里不舒服？"
+    assert segments[0]["start_ms"] == 0
+    assert segments[-1]["speaker"] == "其他"
+
+
+def test_transcriber_failure_sets_failed_with_chinese_message(make_client):
+    with make_client(ExplodingTranscriber()) as client:
+        upload = client.post(
+            "/api/consultations",
+            files={"file": ("问诊.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        cid = upload["id"]
+
+        body = wait_for_status(client, cid, {"failed"})
+
+    assert body["status"] == "failed"
+    assert "转写失败" in body["error_message"]
+    assert body["segments"] == []
+
+
+def test_list_shows_history_newest_first(make_client):
+    with make_client() as client:
+        first = client.post(
+            "/api/consultations",
+            files={"file": ("第一次问诊.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        time.sleep(0.01)
+        second = client.post(
+            "/api/consultations",
+            files={"file": ("第二次问诊.wav", wav_bytes(), "audio/wav")},
+        ).json()
+
+        wait_for_status(client, first["id"], {"transcribed"})
+        wait_for_status(client, second["id"], {"transcribed"})
+
+        lst = client.get("/api/consultations").json()
+
+    assert len(lst) == 2
+    assert [item["id"] for item in lst] == [second["id"], first["id"]]
+    assert {item["audio_file_name"] for item in lst} == {"第一次问诊.wav", "第二次问诊.wav"}
+    assert all(item["status"] == "transcribed" for item in lst)

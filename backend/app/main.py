@@ -22,6 +22,7 @@ def create_app(config: AppConfig, transcriber: Transcriber) -> FastAPI:
         config.db_path.parent.mkdir(parents=True, exist_ok=True)
         app.state.db.init_schema()
         yield
+        app.state.service.close()
 
     app = FastAPI(title="med-scribe", lifespan=lifespan)
 
@@ -31,8 +32,7 @@ def create_app(config: AppConfig, transcriber: Transcriber) -> FastAPI:
 
     app.state.config = config
     app.state.db = Database(config.db_path)
-    app.state.service = ConsultationService(config, app.state.db)
-    app.state.transcriber = transcriber
+    app.state.service = ConsultationService(config, app.state.db, transcriber)
     app.include_router(api_router)
     return app
 
