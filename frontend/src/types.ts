@@ -14,9 +14,12 @@ export interface ConsultationSummary {
   created_at: string;
 }
 
+/** 说话人词表（源：后端 app/transcription.py 的 SPEAKERS / Speaker Literal，改值须同步）。 */
+export type Speaker = "医生" | "患者" | "其他";
+
 export interface TranscriptSegment {
   id: number;
-  speaker: string;
+  speaker: Speaker;
   start_ms: number;
   end_ms: number;
   text: string;
