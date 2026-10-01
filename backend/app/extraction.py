@@ -3,20 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+# 8 个字段键的唯一源是模板 module（契约派生，ADR-0008）；
+# 在此 re-export，供 Draft 校验与既有消费方（routes 等）引用。
+from app.template import DRAFT_FIELD_KEYS
 from app.transcription import Speaker
-
-#: 病历初稿的 8 个字段键（顺序即表单展示顺序）。
-#: 对应中文名：主诉/现病史/既往史/过敏史/查体/辅助检查/诊断/处理意见。
-DRAFT_FIELD_KEYS: tuple[str, ...] = (
-    "chief_complaint",
-    "present_illness",
-    "past_history",
-    "allergy_history",
-    "physical_examination",
-    "auxiliary_examination",
-    "diagnosis",
-    "treatment_plan",
-)
 
 
 @dataclass(frozen=True)

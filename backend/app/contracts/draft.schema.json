@@ -5,14 +5,14 @@
   "description": "Extractor 端口（backend/app/extraction.py）的输出契约：转写分段 → 病历 8 字段初稿。每个字段要么是 null（对话未提及，ADR-0004 禁止编造），要么是 {text, anchor_segment_ids}，锚点必须指向真实存在的转写分段 ID。真实 LLM 接入方（如 Ollama structured output）按此契约实现即可替换假件；在 Ollama format 中使用时可将 $defs 内联展开。",
   "type": "object",
   "properties": {
-    "chief_complaint": { "$ref": "#/$defs/draft_field", "description": "主诉" },
-    "present_illness": { "$ref": "#/$defs/draft_field", "description": "现病史" },
-    "past_history": { "$ref": "#/$defs/draft_field", "description": "既往史" },
-    "allergy_history": { "$ref": "#/$defs/draft_field", "description": "过敏史" },
-    "physical_examination": { "$ref": "#/$defs/draft_field", "description": "查体" },
-    "auxiliary_examination": { "$ref": "#/$defs/draft_field", "description": "辅助检查" },
-    "diagnosis": { "$ref": "#/$defs/draft_field", "description": "诊断" },
-    "treatment_plan": { "$ref": "#/$defs/draft_field", "description": "处理意见" }
+    "chief_complaint": { "$ref": "#/$defs/draft_field", "title": "主诉", "description": "主诉" },
+    "present_illness": { "$ref": "#/$defs/draft_field", "title": "现病史", "description": "现病史" },
+    "past_history": { "$ref": "#/$defs/draft_field", "title": "既往史", "description": "既往史" },
+    "allergy_history": { "$ref": "#/$defs/draft_field", "title": "过敏史", "description": "过敏史" },
+    "physical_examination": { "$ref": "#/$defs/draft_field", "title": "查体", "description": "查体" },
+    "auxiliary_examination": { "$ref": "#/$defs/draft_field", "title": "辅助检查", "description": "辅助检查" },
+    "diagnosis": { "$ref": "#/$defs/draft_field", "title": "诊断", "description": "诊断" },
+    "treatment_plan": { "$ref": "#/$defs/draft_field", "title": "处理意见", "description": "处理意见" }
   },
   "required": [
     "chief_complaint",
@@ -25,6 +25,17 @@
     "treatment_plan"
   ],
   "additionalProperties": false,
+  "x-field-order": [
+    "chief_complaint",
+    "present_illness",
+    "past_history",
+    "allergy_history",
+    "physical_examination",
+    "auxiliary_examination",
+    "diagnosis",
+    "treatment_plan"
+  ],
+  "x-empty-field-label": "对话未提及",
   "$defs": {
     "draft_field": {
       "oneOf": [

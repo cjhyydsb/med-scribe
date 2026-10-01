@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.consultation import ConsultationStatus
-from app.extraction import DRAFT_FIELD_KEYS, Draft, TranscriptSegmentWithId
+from app.extraction import Draft, TranscriptSegmentWithId
+from app.template import DRAFT_FIELD_KEYS
 from app.transcription import TranscriptSegment
 
 
