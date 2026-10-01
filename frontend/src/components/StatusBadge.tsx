@@ -6,6 +6,7 @@ export const STATUS_LABELS: Record<ConsultationStatus, string> = {
   transcribed: "转写完成",
   extracting: "生成初稿中",
   draft_ready: "初稿就绪",
+  finalized: "已定稿",
   failed: "处理失败",
 };
 

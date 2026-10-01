@@ -4,6 +4,7 @@ export type ConsultationStatus =
   | "transcribed"
   | "extracting"
   | "draft_ready"
+  | "finalized"
   | "failed";
 
 export interface ConsultationSummary {
@@ -52,8 +53,32 @@ export const DRAFT_FIELDS: { key: DraftFieldKey; label: string }[] = [
   { key: "treatment_plan", label: "处理意见" },
 ];
 
+/** 患者信息：问诊级元数据，手填，不参与抽取；null 表示未填写。 */
+export interface PatientInfo {
+  name: string | null;
+  gender: string | null;
+  age: string | null;
+}
+
+/** 初稿与定稿的字段级差异（只含真正改动的字段）。 */
+export interface FieldDiff {
+  field_key: DraftFieldKey;
+  draft_text: string | null;
+  final_text: string | null;
+}
+
+export interface DiffResult {
+  changes: FieldDiff[];
+}
+
 export interface ConsultationDetail extends ConsultationSummary {
   error_message: string | null;
   segments: TranscriptSegment[];
+  patient: PatientInfo;
+  /** 初稿快照：系统首次生成的内容，编辑与定稿均不改变（draft_ready/finalized 态可见）。 */
   draft: Draft | null;
+  /** 当前工作副本：表单编辑中的内容（draft_ready/finalized 态可见）。 */
+  working_draft: Draft | null;
+  /** 定稿：医生确认的最终版本（仅 finalized 态可见）。 */
+  final: Draft | null;
 }

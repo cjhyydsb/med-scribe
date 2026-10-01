@@ -17,6 +17,14 @@ from app.transcription import Transcriber
 logger = logging.getLogger(__name__)
 
 
+def _normalize_optional(value: str | None) -> str | None:
+    """患者信息字段：去空白，空串视为未填写（存 NULL）。"""
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
 class ConsultationService:
     """问诊应用服务：上传建档、异步调度转写与抽取任务、查询。"""
 
@@ -52,6 +60,33 @@ class ConsultationService:
             return False
         Path(audio_path).unlink(missing_ok=True)
         return True
+
+    def edit_draft_field(self, consultation_id: str, field_key: str, text: str) -> dict | None:
+        """编辑当前工作副本的单个病历字段；空文本清空该字段。初稿快照不变。"""
+        return self._db.update_working_field(consultation_id, field_key, text)
+
+    def update_patient_info(
+        self, consultation_id: str, *, name: str | None, gender: str | None, age: str | None
+    ) -> dict:
+        """手填患者信息（问诊级元数据，不参与抽取）。空字符串归一为未填写（None）。"""
+        normalized = {
+            "name": _normalize_optional(name),
+            "gender": _normalize_optional(gender),
+            "age": _normalize_optional(age),
+        }
+        return self._db.update_patient(consultation_id, **normalized)
+
+    def finalize_consultation(self, consultation_id: str) -> dict:
+        """保存定稿：把当前工作副本冻结为定稿，返回问诊详情（含初稿快照与定稿）。"""
+        self._db.finalize_consultation(consultation_id)
+        record = self._db.get_consultation(consultation_id)
+        if record is None:  # _require_status 已保证存在，防御性兜底
+            raise KeyError(consultation_id)
+        return record
+
+    def get_diff(self, consultation_id: str) -> list[dict]:
+        """初稿与定稿的字段级差异（仅 finalized 态可查）。"""
+        return self._db.get_diff(consultation_id)
 
     def _run_transcription(self, consultation_id: str, audio_path: Path) -> None:
         """后台任务：pending → transcribing →（transcribed | failed），转写成功后接续抽取。"""

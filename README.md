@@ -67,6 +67,23 @@ cd backend
 - **假实现**：`backend/app/fake_extractor.py`，按确定性关键词规则生成字段值与锚点，测试可完全预测。
 - **管线**：转写完成（transcribed）后自动进入抽取（extracting）→ 初稿就绪（draft_ready）；任一环节失败落 failed。初稿按字段落库于 `draft_fields` 表（每字段一行，含锚点 JSON），支撑后续编辑定稿的字段级保存。
 
-## 当前状态（T3 初稿生成）
+## 编辑与定稿（T4）
 
-已打通：上传问诊录音（mp3/m4a/wav）→ 校验落盘 → 创建问诊 → 异步转写 → 自动抽取 → 前端轮询 → 详情页展示转写分段与病历初稿表单（点击非空字段值跳转并高亮对应转写分段，未提及字段显示"对话未提及"）。当前转写与抽取均为**假实现**（`backend/app/fake_transcriber.py`、`backend/app/fake_extractor.py`）；真实 FunASR 转写与 Ollama LLM 抽取在后续票替换同一端口。
+初稿就绪后医生在表单中逐字段修订，确认后保存定稿。三个版本并存、互不覆盖：
+
+- **初稿快照**（`draft_fields` 表）：系统首次生成的内容，**不可变**，编辑与定稿均不改动；
+- **工作副本**（`draft_working_fields` 表）：表单当前编辑内容，定稿前可反复修改；
+- **定稿**（`final_fields` 表）：保存定稿时工作副本的冻结版本，另含 `finalized` 状态。
+
+API（详情 `GET /api/consultations/{id}` 同时返回 `draft`（快照）、`working_draft`（工作副本）、`final`（定稿）与 `patient`（患者信息），均为"8 键恒在、空字段为 null"的对象）：
+
+- `PUT /api/consultations/{id}/draft-fields/{field_key}` — 编辑单个字段（仅 draft_ready 态，空文本清空该字段；编辑保留原锚点，手填字段锚点为空）
+- `PUT /api/consultations/{id}/patient` — 手填患者姓名/性别/年龄（问诊级元数据，不参与抽取）
+- `POST /api/consultations/{id}/finalize` — 保存定稿（draft_ready → finalized，定稿后表单锁定）
+- `GET /api/consultations/{id}/diff` — 初稿与定稿的字段级差异，只列真正改动的字段：`{"changes": [{"field_key", "draft_text", "final_text"}]}`（null 表示"对话未提及"/已清空）
+
+**T5（PDF 导出）应使用**：`final`（定稿 8 字段）+ `patient`（姓名/性别/年龄）+ 问诊元数据（`audio_file_name`/`created_at`）；差异对比用 `diff` 端点。删除问诊时以上新表随 consultation_id 级联清理。
+
+## 当前状态（T4 编辑与定稿）
+
+已打通：上传问诊录音（mp3/m4a/wav）→ 校验落盘 → 创建问诊 → 异步转写 → 自动抽取 → 前端轮询 → 详情页展示转写分段与病历初稿表单，**初稿可逐字段编辑保存、手填患者姓名/性别/年龄、一键保存定稿；定稿后表单锁定为只读，可查看初稿与定稿的字段级差异（改前/改后），初稿快照永久留存**（点击"转写依据"跳转并高亮对应转写分段，未提及字段显示"对话未提及"）。当前转写与抽取均为**假实现**（`backend/app/fake_transcriber.py`、`backend/app/fake_extractor.py`）；真实 FunASR 转写与 Ollama LLM 抽取在后续票替换同一端口。

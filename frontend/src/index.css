@@ -142,6 +142,11 @@ button:disabled {
   color: #15803d;
 }
 
+.status-finalized {
+  background: #ece6f9;
+  color: #6d28d9;
+}
+
 .status-failed {
   background: #fdeaea;
   color: #b91c1c;
@@ -297,15 +302,183 @@ button.draft-value.draft-value-active {
   color: var(--primary);
 }
 
-.draft-anchor-count {
+/* 锚点跳转入口（“N 处转写依据”）：表现为内联链接 */
+button.draft-anchor-count {
+  background: none;
+  border: none;
+  padding: 0;
   color: var(--muted);
   font-size: 0.82rem;
-  text-decoration: none;
-  margin-left: 4px;
+  cursor: pointer;
+}
+
+button.draft-anchor-count:hover,
+button.draft-anchor-count.draft-anchor-active {
+  color: var(--primary);
+}
+
+.draft-final-text {
+  margin: 0;
 }
 
 .draft-empty {
   color: var(--muted);
+}
+
+/* 字段级编辑 */
+.draft-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.draft-input {
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  line-height: 1.6;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  resize: vertical;
+  background: #fff;
+}
+
+.draft-input:focus {
+  outline: 2px solid rgba(37, 99, 235, 0.35);
+  border-color: var(--primary);
+}
+
+.draft-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+button.draft-save {
+  padding: 3px 12px;
+  font-size: 0.85rem;
+}
+
+.draft-dirty {
+  color: #b45309;
+  font-size: 0.82rem;
+}
+
+.draft-saved {
+  color: #15803d;
+  font-size: 0.82rem;
+}
+
+/* 患者信息编辑区 */
+.patient-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+
+.patient-row {
+  display: flex;
+  gap: 16px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.patient-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.patient-input {
+  font: inherit;
+  color: var(--text);
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  min-width: 140px;
+}
+
+.patient-input:focus {
+  outline: 2px solid rgba(37, 99, 235, 0.35);
+  border-color: var(--primary);
+}
+
+/* 保存定稿 */
+.finalize-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
+button.finalize-button {
+  background: #16a34a;
+  padding: 10px 26px;
+  font-size: 1rem;
+}
+
+button.finalize-button:disabled {
+  background: #9dcfab;
+}
+
+/* 初稿/定稿差异 */
+.diff-entry {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  margin-top: 10px;
+}
+
+.diff-table th,
+.diff-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.95rem;
+  line-height: 1.6;
+}
+
+.diff-table tr:last-child th,
+.diff-table tr:last-child td {
+  border-bottom: none;
+}
+
+.diff-table thead th {
+  background: #fafbfc;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.diff-table th[scope="row"] {
+  width: 96px;
+  background: #fafbfc;
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.diff-before {
+  color: var(--muted);
+}
+
+.diff-after {
+  color: #15803d;
 }
 
 /* 锚点跳转高亮的转写分段 */

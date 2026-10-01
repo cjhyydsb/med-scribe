@@ -1,12 +1,23 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
-import { deleteConsultation, getConsultation } from "../api";
+import {
+  deleteConsultation,
+  finalizeConsultation,
+  getConsultation,
+  getDiff,
+  updateDraftField,
+  updatePatient,
+} from "../api";
+import DiffView from "../components/DiffView";
 import DraftForm from "../components/DraftForm";
+import PatientInfoForm from "../components/PatientInfoForm";
 import StatusBadge from "../components/StatusBadge";
-import type { ConsultationDetail, TranscriptSegment } from "../types";
+import type { ConsultationDetail, DraftFieldValue, TranscriptSegment } from "../types";
+import type { DiffResult } from "../types";
+import type { DraftFieldKey, PatientInfo } from "../types";
 
-/** 仍需轮询的状态：初稿就绪或失败后停止。 */
+/** 仍需轮询的状态：初稿就绪、已定稿或失败后停止。 */
 const POLLING_STATUSES = new Set(["pending", "transcribing", "transcribed", "extracting"]);
 
 function formatMs(ms: number): string {
@@ -45,7 +56,11 @@ export default function ConsultationDetailPage() {
   const [detail, setDetail] = useState<ConsultationDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [finalizing, setFinalizing] = useState(false);
   const [highlightedIds, setHighlightedIds] = useState<number[]>([]);
+  const [diff, setDiff] = useState<DiffResult | null>(null);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
 
   const handleDelete = async () => {
     if (!detail) return;
@@ -64,6 +79,59 @@ export default function ConsultationDetailPage() {
   };
 
   const handleHighlight = useCallback((ids: number[]) => setHighlightedIds(ids), []);
+
+  const handleSaveField = useCallback(
+    async (key: DraftFieldKey, text: string): Promise<DraftFieldValue | null> => {
+      const value = await updateDraftField(id!, key, text);
+      setDetail((cur) =>
+        cur && cur.working_draft
+          ? { ...cur, working_draft: { ...cur.working_draft, [key]: value } }
+          : cur,
+      );
+      return value;
+    },
+    [id],
+  );
+
+  const handleSavePatient = useCallback(
+    async (patient: PatientInfo): Promise<PatientInfo> => {
+      const saved = await updatePatient(id!, patient);
+      setDetail((cur) => (cur ? { ...cur, patient: saved } : cur));
+      return saved;
+    },
+    [id],
+  );
+
+  const handleFinalize = async () => {
+    if (!detail) return;
+    const confirmed = window.confirm(
+      "确定保存为定稿吗？定稿后表单不可再编辑，初稿快照将留存用于对比。",
+    );
+    if (!confirmed) return;
+    setFinalizing(true);
+    setError(null);
+    try {
+      setDetail(await finalizeConsultation(detail.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存定稿失败");
+    } finally {
+      setFinalizing(false);
+    }
+  };
+
+  const handleToggleDiff = async () => {
+    if (diffOpen) {
+      setDiffOpen(false);
+      return;
+    }
+    setDiffError(null);
+    try {
+      setDiff(await getDiff(id!));
+      setDiffOpen(true);
+    } catch (err) {
+      setDiffError(err instanceof Error ? err.message : "加载差异失败");
+    }
+  };
 
   useEffect(() => {
     if (!id) return;
@@ -92,6 +160,9 @@ export default function ConsultationDetailPage() {
       if (timer) clearTimeout(timer);
     };
   }, [id]);
+
+  const editable = detail?.status === "draft_ready" && detail.working_draft !== null;
+  const finalized = detail?.status === "finalized" && detail.final !== null;
 
   return (
     <main className="page">
@@ -130,17 +201,61 @@ export default function ConsultationDetailPage() {
             <p className="error-text">{detail.error_message ?? "处理失败，请重新上传录音。"}</p>
           )}
 
-          {detail.draft && (
+          <section aria-label="患者信息">
+            <h2>患者信息</h2>
+            <p className="muted draft-hint">姓名/性别/年龄为手填信息，随病历保存（不参与自动抽取）。</p>
+            <PatientInfoForm patient={detail.patient} onSave={handleSavePatient} />
+          </section>
+
+          {editable && (
             <section aria-label="病历初稿">
-              <h2>病历初稿</h2>
+              <h2>病历初稿（可编辑）</h2>
               <p className="muted draft-hint">
-                初稿由系统自动生成，点击字段值可跳转并高亮对应的转写分段进行核对。
+                初稿由系统自动生成，可直接修改；对话未提及的字段可手动补充，清空保存即恢复“对话未提及”。
+                点击“转写依据”可跳转并高亮对应的转写分段进行核对。
               </p>
               <DraftForm
-                draft={detail.draft}
+                mode="edit"
+                values={detail.working_draft!}
+                highlightedIds={highlightedIds}
+                onHighlight={handleHighlight}
+                onSaveField={handleSaveField}
+              />
+              <div className="finalize-row">
+                <button
+                  type="button"
+                  className="finalize-button"
+                  disabled={finalizing}
+                  onClick={() => void handleFinalize()}
+                >
+                  {finalizing ? "正在保存定稿…" : "保存定稿"}
+                </button>
+                <span className="muted">
+                  保存后表单锁定为定稿，系统初稿快照原样留存，可随时对比差异。
+                </span>
+              </div>
+            </section>
+          )}
+
+          {finalized && (
+            <section aria-label="病历定稿">
+              <h2>病历（已定稿）</h2>
+              <p className="muted draft-hint">
+                以下为医生确认的定稿内容；系统初稿快照已留存，点击“转写依据”仍可核对原文。
+              </p>
+              <DraftForm
+                mode="readonly"
+                values={detail.final!}
                 highlightedIds={highlightedIds}
                 onHighlight={handleHighlight}
               />
+              <div className="diff-entry">
+                <button type="button" onClick={() => void handleToggleDiff()}>
+                  {diffOpen ? "收起差异" : "查看与初稿的差异"}
+                </button>
+                {diffError && <span className="error-text">{diffError}</span>}
+              </div>
+              {diffOpen && diff && <DiffView changes={diff.changes} />}
             </section>
           )}
 
