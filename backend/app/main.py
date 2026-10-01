@@ -3,12 +3,15 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from app.config import AppConfig
 from app.db import Database
 from app.fake_transcriber import FakeTranscriber
 from app.routes import api_router
+from app.service import ConsultationService
 from app.transcription import Transcriber
 
 
@@ -21,8 +24,14 @@ def create_app(config: AppConfig, transcriber: Transcriber) -> FastAPI:
         yield
 
     app = FastAPI(title="med-scribe", lifespan=lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_handler(request: Request, exc: RequestValidationError):
+        return JSONResponse(status_code=422, content={"detail": "请求参数有误，请上传 mp3、m4a 或 wav 格式的音频文件"})
+
     app.state.config = config
     app.state.db = Database(config.db_path)
+    app.state.service = ConsultationService(config, app.state.db)
     app.state.transcriber = transcriber
     app.include_router(api_router)
     return app
