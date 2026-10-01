@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 import threading
 import time
 import wave
@@ -211,6 +212,92 @@ def test_transcriber_failure_sets_failed_with_chinese_message(make_client):
     assert body["status"] == "failed"
     assert "转写失败" in body["error_message"]
     assert body["segments"] == []
+
+
+def test_delete_removes_record_and_audio_file(make_client, tmp_path):
+    with make_client() as client:
+        upload = client.post(
+            "/api/consultations",
+            files={"file": ("问诊.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        cid = upload["id"]
+        wait_for_status(client, cid, {"transcribed"})
+
+        resp = client.delete(f"/api/consultations/{cid}")
+
+        assert resp.status_code == 204
+        # 删除后再访问 404、列表不再出现
+        assert client.get(f"/api/consultations/{cid}").status_code == 404
+        assert client.get("/api/consultations").json() == []
+
+    # SQLite 记录（问诊行与转写分段）与磁盘音频文件均被清除
+    conn = sqlite3.connect(tmp_path / "med-scribe-test.db")
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM consultations").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM transcript_segments").fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert list((tmp_path / "audio").iterdir()) == []
+
+
+def test_delete_unknown_consultation_returns_404(make_client):
+    with make_client() as client:
+        resp = client.delete("/api/consultations/not-exist")
+
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "问诊不存在"
+
+
+def test_delete_keeps_other_consultations(make_client, tmp_path):
+    with make_client() as client:
+        keep = client.post(
+            "/api/consultations",
+            files={"file": ("保留.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        drop = client.post(
+            "/api/consultations",
+            files={"file": ("删除.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        wait_for_status(client, keep["id"], {"transcribed"})
+        wait_for_status(client, drop["id"], {"transcribed"})
+
+        assert client.delete(f"/api/consultations/{drop['id']}").status_code == 204
+
+        # 未被删除的问诊：详情可见、仍在列表中、音频文件完好
+        assert client.get(f"/api/consultations/{keep['id']}").status_code == 200
+        lst = client.get("/api/consultations").json()
+        assert [item["id"] for item in lst] == [keep["id"]]
+        assert client.get(f"/api/consultations/{drop['id']}").status_code == 404
+
+    remaining = [p.name for p in (tmp_path / "audio").iterdir()]
+    assert len(remaining) == 1
+    assert remaining[0].startswith(keep["id"])
+
+
+def test_delete_while_transcribing_stays_deleted(make_client, tmp_path):
+    """转写进行中删除问诊：后台任务结束后不复活任何记录或文件。"""
+    transcriber = GatedTranscriber()
+    with make_client(transcriber) as client:
+        upload = client.post(
+            "/api/consultations",
+            files={"file": ("问诊.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        cid = upload["id"]
+        wait_for_status(client, cid, {"transcribing"})
+        assert transcriber.entered.wait(timeout=5)
+
+        assert client.delete(f"/api/consultations/{cid}").status_code == 204
+
+        transcriber.release.set()
+    # with 块退出触发 lifespan 关闭线程池，此时后台任务已结束
+
+    conn = sqlite3.connect(tmp_path / "med-scribe-test.db")
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM consultations").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM transcript_segments").fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert list((tmp_path / "audio").iterdir()) == []
 
 
 def test_list_shows_history_newest_first(make_client):

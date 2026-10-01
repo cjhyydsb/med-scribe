@@ -31,3 +31,8 @@ export async function uploadConsultation(file: File): Promise<ConsultationDetail
   if (!resp.ok) throw new Error(await parseError(resp));
   return resp.json();
 }
+
+export async function deleteConsultation(id: string): Promise<void> {
+  const resp = await fetch(`${BASE}/consultations/${id}`, { method: "DELETE" });
+  if (!resp.ok) throw new Error(await parseError(resp));
+}

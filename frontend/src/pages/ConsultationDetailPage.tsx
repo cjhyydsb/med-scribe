@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 
-import { getConsultation } from "../api";
+import { deleteConsultation, getConsultation } from "../api";
 import StatusBadge from "../components/StatusBadge";
 import type { ConsultationDetail, TranscriptSegment } from "../types";
 
@@ -34,8 +34,26 @@ function SegmentRow({ segment }: { segment: TranscriptSegment }) {
 
 export default function ConsultationDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const [detail, setDetail] = useState<ConsultationDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
+  const handleDelete = async () => {
+    if (!detail) return;
+    const confirmed = window.confirm(
+      `确定要删除「${detail.audio_file_name}」吗？删除后音频与转写记录将无法恢复。`,
+    );
+    if (!confirmed) return;
+    setDeleting(true);
+    try {
+      await deleteConsultation(detail.id);
+      navigate("/");
+    } catch (err) {
+      setDeleting(false);
+      setError(err instanceof Error ? err.message : "删除问诊失败");
+    }
+  };
 
   useEffect(() => {
     if (!id) return;
@@ -81,6 +99,14 @@ export default function ConsultationDetailPage() {
             <div className="detail-meta">
               <span>上传时间：{formatTime(detail.created_at)}</span>
               <StatusBadge status={detail.status} />
+              <button
+                type="button"
+                className="link-button danger"
+                disabled={deleting}
+                onClick={() => void handleDelete()}
+              >
+                {deleting ? "正在删除…" : "删除问诊"}
+              </button>
             </div>
           </header>
 
