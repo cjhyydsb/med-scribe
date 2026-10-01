@@ -9,9 +9,11 @@ from fastapi import UploadFile
 
 from app.audio import save_audio
 from app.config import AppConfig
+from app.consultation import ConsultationStatus
 from app.contracts import validate_draft_payload
-from app.db import Database
+from app.db import Database, InvalidStatusError
 from app.extraction import Draft, Extractor, TranscriptSegmentWithId
+from app.pdf_export import export_filename, render_medical_record_pdf
 from app.transcription import Transcriber
 
 logger = logging.getLogger(__name__)
@@ -87,6 +89,18 @@ class ConsultationService:
     def get_diff(self, consultation_id: str) -> list[dict]:
         """初稿与定稿的字段级差异（仅 finalized 态可查）。"""
         return self._db.get_diff(consultation_id)
+
+    def export_pdf(self, consultation_id: str) -> tuple[str, bytes]:
+        """导出定稿病历 PDF（仅 finalized 态允许），返回 (文件名, PDF 字节)。"""
+        record = self._db.get_consultation(consultation_id)
+        if record is None:
+            raise KeyError(consultation_id)
+        if record["status"] != ConsultationStatus.FINALIZED.value:
+            raise InvalidStatusError(
+                f"问诊当前状态为 {record['status']}，导出 PDF 仅在 "
+                f"{ConsultationStatus.FINALIZED.value} 状态下允许"
+            )
+        return export_filename(record), render_medical_record_pdf(record)
 
     def _run_transcription(self, consultation_id: str, audio_path: Path) -> None:
         """后台任务：pending → transcribing →（transcribed | failed），转写成功后接续抽取。"""

@@ -83,3 +83,8 @@ export async function getDiff(id: string): Promise<DiffResult> {
   if (!resp.ok) throw new Error(await parseError(resp));
   return resp.json();
 }
+
+/** 定稿病历 PDF 的导出地址：浏览器打开即可预览/下载（服务端渲染，仅定稿后可访问）。 */
+export function exportPdfUrl(id: string): string {
+  return `${BASE}/consultations/${id}/export.pdf`;
+}

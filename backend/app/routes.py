@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from urllib.parse import quote
+
 from fastapi import APIRouter, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
@@ -101,6 +103,24 @@ def get_diff(consultation_id: str, request: Request):
     except InvalidStatusError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     return {"changes": changes}
+
+
+@api_router.get("/consultations/{consultation_id}/export.pdf")
+def export_consultation_pdf(consultation_id: str, request: Request):
+    """导出定稿病历 PDF（服务端渲染，通用门诊病历版式；仅定稿后允许）。"""
+    try:
+        filename, pdf_bytes = request.app.state.service.export_pdf(consultation_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="问诊不存在")
+    except InvalidStatusError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    # inline 供浏览器预览；filename* 用 RFC 5987 编码中文文件名
+    disposition = f"inline; filename=record.pdf; filename*=UTF-8''{quote(filename)}"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": disposition},
+    )
 
 
 @api_router.delete("/consultations/{consultation_id}", status_code=204)
