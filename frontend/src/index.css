@@ -1,0 +1,210 @@
+:root {
+  --text: #333;
+  --muted: #777;
+  --bg: #f5f6f8;
+  --card-bg: #fff;
+  --border: #e2e4e8;
+  --primary: #2563eb;
+  --danger: #dc2626;
+  font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  color: var(--text);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+}
+
+.page {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 24px 16px 64px;
+}
+
+h1 {
+  font-size: 1.5rem;
+}
+
+h2 {
+  font-size: 1.15rem;
+  margin-top: 28px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.error-text {
+  color: var(--danger);
+  margin: 8px 0;
+}
+
+/* 上传卡片 */
+.upload-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin: 16px 0 24px;
+}
+
+.upload-label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+.upload-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+button {
+  background: var(--primary);
+  border: none;
+  color: #fff;
+  padding: 8px 18px;
+  border-radius: 6px;
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+button:disabled {
+  background: #9db4f5;
+  cursor: not-allowed;
+}
+
+/* 列表 */
+.consultation-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.consultation-table th,
+.consultation-table td {
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.95rem;
+}
+
+.consultation-table th {
+  background: #fafbfc;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.consultation-table tr:last-child td {
+  border-bottom: none;
+}
+
+/* 状态徽标 */
+.status-badge {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.status-pending {
+  background: #f1f2f4;
+  color: #555;
+}
+
+.status-transcribing {
+  background: #e8f0fe;
+  color: #1d4ed8;
+}
+
+.status-transcribed {
+  background: #e6f6ec;
+  color: #15803d;
+}
+
+.status-failed {
+  background: #fdeaea;
+  color: #b91c1c;
+}
+
+/* 详情页 */
+.back-link {
+  color: var(--primary);
+  text-decoration: none;
+}
+
+.detail-header h1 {
+  margin-bottom: 4px;
+}
+
+.detail-meta {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  color: var(--muted);
+}
+
+.segment-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.segment {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin-bottom: 10px;
+}
+
+.segment-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.segment-time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.85rem;
+}
+
+.segment-text {
+  margin: 0;
+  line-height: 1.6;
+}
+
+.speaker-tag {
+  display: inline-block;
+  padding: 1px 10px;
+  border-radius: 4px;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.speaker-医生 {
+  background: #e8f0fe;
+  color: #1d4ed8;
+}
+
+.speaker-患者 {
+  background: #e6f6ec;
+  color: #15803d;
+}
+
+.speaker-其他 {
+  background: #f1f2f4;
+  color: #555;
+}
