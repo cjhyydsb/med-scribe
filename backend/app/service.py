@@ -9,19 +9,22 @@ from fastapi import UploadFile
 
 from app.audio import save_audio
 from app.config import AppConfig
+from app.contracts import validate_draft_payload
 from app.db import Database
+from app.extraction import Draft, Extractor, TranscriptSegmentWithId
 from app.transcription import Transcriber
 
 logger = logging.getLogger(__name__)
 
 
 class ConsultationService:
-    """问诊应用服务：上传建档、异步调度转写任务、查询。"""
+    """问诊应用服务：上传建档、异步调度转写与抽取任务、查询。"""
 
-    def __init__(self, config: AppConfig, db: Database, transcriber: Transcriber) -> None:
+    def __init__(self, config: AppConfig, db: Database, transcriber: Transcriber, extractor: Extractor) -> None:
         self._config = config
         self._db = db
         self._transcriber = transcriber
+        self._extractor = extractor
         self._executor = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="transcribe"
         )
@@ -51,7 +54,7 @@ class ConsultationService:
         return True
 
     def _run_transcription(self, consultation_id: str, audio_path: Path) -> None:
-        """后台任务：pending → transcribing →（transcribed | failed）。"""
+        """后台任务：pending → transcribing →（transcribed | failed），转写成功后接续抽取。"""
         try:
             self._db.mark_transcribing(consultation_id)
             segments = self._transcriber.transcribe(audio_path)
@@ -59,3 +62,29 @@ class ConsultationService:
         except Exception as exc:  # noqa: BLE001 —— 任何转写异常都落到 failed 态
             logger.exception("问诊 %s 转写失败", consultation_id)
             self._db.fail_transcription(consultation_id, f"转写失败：{exc}")
+            return
+        self._run_extraction(consultation_id)
+
+    def _run_extraction(self, consultation_id: str) -> None:
+        """后台任务：transcribed → extracting →（draft_ready | failed）。"""
+        try:
+            self._db.mark_extracting(consultation_id)
+            segments = self._db.list_segments(consultation_id)
+            draft = self._extractor.extract(segments)
+            self._check_draft(draft, segments)
+            self._db.save_draft(consultation_id, draft)
+        except Exception as exc:  # noqa: BLE001 —— 任何抽取异常都落到 failed 态
+            logger.exception("问诊 %s 初稿生成失败", consultation_id)
+            self._db.fail_extraction(consultation_id, f"初稿生成失败：{exc}")
+
+    @staticmethod
+    def _check_draft(draft: Draft, segments: list[TranscriptSegmentWithId]) -> None:
+        """红线校验：输出符合契约，且锚点指向真实存在的转写分段（ADR-0004）。"""
+        validate_draft_payload(draft.to_payload())
+        known_ids = {seg.id for seg in segments}
+        for key, value in draft.fields.items():
+            if value is None:
+                continue
+            missing = set(value.anchor_segment_ids) - known_ids
+            if missing:
+                raise ValueError(f"字段 {key} 的锚点指向不存在的转写分段：{sorted(missing)}")

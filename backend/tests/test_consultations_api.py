@@ -74,14 +74,14 @@ def test_upload_wav_creates_consultation(make_client, tmp_path):
         assert resp.status_code == 201
         body = resp.json()
         assert body["id"]
-        assert body["status"] in {"pending", "transcribing", "transcribed"}
+        assert body["status"] in {"pending", "transcribing", "transcribed", "extracting", "draft_ready"}
         assert body["audio_file_name"] == "问诊录音.wav"
 
         # 上传后立即可轮询问诊状态
         detail = client.get(f"/api/consultations/{body['id']}")
         assert detail.status_code == 200
         assert detail.json()["id"] == body["id"]
-        assert detail.json()["status"] in {"pending", "transcribing", "transcribed"}
+        assert detail.json()["status"] in {"pending", "transcribing", "transcribed", "extracting", "draft_ready"}
 
     # 音频文件已落盘到音频目录
     saved = list((tmp_path / "audio").iterdir())
@@ -172,8 +172,8 @@ def test_transcribing_state_visible_before_completion(make_client):
         assert still["segments"] == []
 
         transcriber.release.set()
-        done = wait_for_status(client, cid, {"transcribed"})
-        assert done["status"] == "transcribed"
+        done = wait_for_status(client, cid, {"draft_ready"})
+        assert done["status"] == "draft_ready"
         assert done["segments"] != []
 
 
@@ -185,12 +185,13 @@ def test_upload_transcribes_to_segments(make_client):
         ).json()
         cid = upload["id"]
 
-        body = wait_for_status(client, cid, {"transcribed"})
+        body = wait_for_status(client, cid, {"draft_ready"})
 
     segments = body["segments"]
     assert len(segments) == 5
     assert {seg["speaker"] for seg in segments} == {"医生", "患者", "其他"}
     for seg in segments:
+        assert isinstance(seg["id"], int)  # 分段 ID 供初稿锚点引用
         assert seg["start_ms"] <= seg["end_ms"]
         assert seg["text"]
     assert segments[0]["speaker"] == "医生"
@@ -221,7 +222,7 @@ def test_delete_removes_record_and_audio_file(make_client, tmp_path):
             files={"file": ("问诊.wav", wav_bytes(), "audio/wav")},
         ).json()
         cid = upload["id"]
-        wait_for_status(client, cid, {"transcribed"})
+        wait_for_status(client, cid, {"draft_ready"})
 
         resp = client.delete(f"/api/consultations/{cid}")
 
@@ -230,11 +231,12 @@ def test_delete_removes_record_and_audio_file(make_client, tmp_path):
         assert client.get(f"/api/consultations/{cid}").status_code == 404
         assert client.get("/api/consultations").json() == []
 
-    # SQLite 记录（问诊行与转写分段）与磁盘音频文件均被清除
+    # SQLite 记录（问诊行、转写分段、初稿字段）与磁盘音频文件均被清除
     conn = sqlite3.connect(tmp_path / "med-scribe-test.db")
     try:
         assert conn.execute("SELECT COUNT(*) FROM consultations").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM transcript_segments").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM draft_fields").fetchone()[0] == 0
     finally:
         conn.close()
     assert list((tmp_path / "audio").iterdir()) == []
@@ -258,8 +260,8 @@ def test_delete_keeps_other_consultations(make_client, tmp_path):
             "/api/consultations",
             files={"file": ("删除.wav", wav_bytes(), "audio/wav")},
         ).json()
-        wait_for_status(client, keep["id"], {"transcribed"})
-        wait_for_status(client, drop["id"], {"transcribed"})
+        wait_for_status(client, keep["id"], {"draft_ready"})
+        wait_for_status(client, drop["id"], {"draft_ready"})
 
         assert client.delete(f"/api/consultations/{drop['id']}").status_code == 204
 
@@ -312,12 +314,12 @@ def test_list_shows_history_newest_first(make_client):
             files={"file": ("第二次问诊.wav", wav_bytes(), "audio/wav")},
         ).json()
 
-        wait_for_status(client, first["id"], {"transcribed"})
-        wait_for_status(client, second["id"], {"transcribed"})
+        wait_for_status(client, first["id"], {"draft_ready"})
+        wait_for_status(client, second["id"], {"draft_ready"})
 
         lst = client.get("/api/consultations").json()
 
     assert len(lst) == 2
     assert [item["id"] for item in lst] == [second["id"], first["id"]]
     assert {item["audio_file_name"] for item in lst} == {"第一次问诊.wav", "第二次问诊.wav"}
-    assert all(item["status"] == "transcribed" for item in lst)
+    assert all(item["status"] == "draft_ready" for item in lst)

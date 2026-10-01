@@ -43,8 +43,9 @@ export default function ConsultationListPage() {
     [refresh],
   );
 
-  // 有进行中的问诊时定时刷新列表
-  const hasActive = items?.some((item) => item.status === "pending" || item.status === "transcribing") ?? false;
+  // 有进行中的问诊（转写或初稿生成中）时定时刷新列表
+  const ACTIVE_STATUSES = new Set(["pending", "transcribing", "transcribed", "extracting"]);
+  const hasActive = items?.some((item) => ACTIVE_STATUSES.has(item.status)) ?? false;
   useEffect(() => {
     if (!hasActive) return;
     const timer = setInterval(() => void refresh(), 2000);
