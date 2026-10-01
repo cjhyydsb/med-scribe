@@ -10,10 +10,6 @@ export const STATUS_LABELS: Record<ConsultationStatus, string> = {
   failed: "处理失败",
 };
 
-export function isConsultationStatus(value: string): value is ConsultationStatus {
-  return value in STATUS_LABELS;
-}
-
 export default function StatusBadge({ status }: { status: ConsultationStatus }) {
   return <span className={`status-badge status-${status}`}>{STATUS_LABELS[status]}</span>;
 }
