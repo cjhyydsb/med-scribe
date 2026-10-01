@@ -1,9 +1,13 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { deleteConsultation, getConsultation } from "../api";
+import DraftForm from "../components/DraftForm";
 import StatusBadge from "../components/StatusBadge";
 import type { ConsultationDetail, TranscriptSegment } from "../types";
+
+/** 仍需轮询的状态：初稿就绪或失败后停止。 */
+const POLLING_STATUSES = new Set(["pending", "transcribing", "transcribed", "extracting"]);
 
 function formatMs(ms: number): string {
   const totalSeconds = Math.floor(ms / 1000);
@@ -18,9 +22,12 @@ function formatTime(iso: string): string {
   return date.toLocaleString("zh-CN", { hour12: false });
 }
 
-function SegmentRow({ segment }: { segment: TranscriptSegment }) {
+function SegmentRow({ segment, highlighted }: { segment: TranscriptSegment; highlighted: boolean }) {
   return (
-    <li className="segment">
+    <li
+      data-segment-id={segment.id}
+      className={`segment${highlighted ? " segment-highlight" : ""}`}
+    >
       <div className="segment-meta">
         <span className={`speaker-tag speaker-${segment.speaker}`}>{segment.speaker}</span>
         <span className="segment-time">
@@ -38,6 +45,7 @@ export default function ConsultationDetailPage() {
   const [detail, setDetail] = useState<ConsultationDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [highlightedIds, setHighlightedIds] = useState<number[]>([]);
 
   const handleDelete = async () => {
     if (!detail) return;
@@ -55,6 +63,8 @@ export default function ConsultationDetailPage() {
     }
   };
 
+  const handleHighlight = useCallback((ids: number[]) => setHighlightedIds(ids), []);
+
   useEffect(() => {
     if (!id) return;
     let disposed = false;
@@ -66,7 +76,7 @@ export default function ConsultationDetailPage() {
         if (disposed) return;
         setDetail(next);
         setError(null);
-        if (next.status === "pending" || next.status === "transcribing") {
+        if (POLLING_STATUSES.has(next.status)) {
           timer = setTimeout(() => void poll(), 1000);
         }
       } catch (err) {
@@ -113,18 +123,39 @@ export default function ConsultationDetailPage() {
           {(detail.status === "pending" || detail.status === "transcribing") && (
             <p className="muted">正在转写，请稍候…页面会自动更新。</p>
           )}
+          {(detail.status === "transcribed" || detail.status === "extracting") && (
+            <p className="muted">转写完成，正在生成病历初稿…页面会自动更新。</p>
+          )}
           {detail.status === "failed" && (
-            <p className="error-text">{detail.error_message ?? "转写失败，请重新上传录音。"}</p>
+            <p className="error-text">{detail.error_message ?? "处理失败，请重新上传录音。"}</p>
+          )}
+
+          {detail.draft && (
+            <section aria-label="病历初稿">
+              <h2>病历初稿</h2>
+              <p className="muted draft-hint">
+                初稿由系统自动生成，点击字段值可跳转并高亮对应的转写分段进行核对。
+              </p>
+              <DraftForm
+                draft={detail.draft}
+                highlightedIds={highlightedIds}
+                onHighlight={handleHighlight}
+              />
+            </section>
           )}
 
           <section>
             <h2>转写</h2>
             {detail.segments.length === 0 ? (
-              detail.status === "transcribed" && <p className="muted">转写结果为空。</p>
+              <p className="muted">暂无转写内容。</p>
             ) : (
               <ol className="segment-list">
-                {detail.segments.map((segment, index) => (
-                  <SegmentRow key={index} segment={segment} />
+                {detail.segments.map((segment) => (
+                  <SegmentRow
+                    key={segment.id}
+                    segment={segment}
+                    highlighted={highlightedIds.includes(segment.id)}
+                  />
                 ))}
               </ol>
             )}

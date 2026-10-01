@@ -4,7 +4,9 @@ export const STATUS_LABELS: Record<ConsultationStatus, string> = {
   pending: "等待转写",
   transcribing: "转写中",
   transcribed: "转写完成",
-  failed: "转写失败",
+  extracting: "生成初稿中",
+  draft_ready: "初稿就绪",
+  failed: "处理失败",
 };
 
 export function isConsultationStatus(value: string): value is ConsultationStatus {
