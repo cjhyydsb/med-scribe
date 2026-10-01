@@ -41,7 +41,15 @@ export type DraftFieldKey =
 /** 病历初稿 8 字段：恒含全部键，与后端契约 backend/app/contracts/draft.schema.json 一致。 */
 export type Draft = Record<DraftFieldKey, DraftFieldValue | null>;
 
-/** 字段展示顺序与中文名（表单固定 8 项）。 */
+/**
+ * 字段展示顺序与中文名——手写副本，唯一源是后端契约
+ * backend/app/contracts/draft.schema.json（ADR-0008）：
+ * 每字段 properties[key].title = 中文名，顶层 x-field-order = 展示顺序，
+ * x-empty-field-label = 空值文案"对话未提及"（本文件各处硬编码同款文案）。
+ * 改字段必须同步契约；顺序与标签由后端测试钉住
+ * （test_extractor_contract.py 的 schema pin + test_template.py 的构建测试）。
+ * 前端无测试框架，本注释即契约指针。
+ */
 export const DRAFT_FIELDS: { key: DraftFieldKey; label: string }[] = [
   { key: "chief_complaint", label: "主诉" },
   { key: "present_illness", label: "现病史" },
