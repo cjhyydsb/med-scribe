@@ -1,62 +1,116 @@
 @echo off
-chcp 65001 >nul
 rem ============================================================
-rem  med-scribe ä¸€é”®å¯åŠ¨ï¼šåŽç«¯ FastAPI(8000) + å‰ç«¯ Vite(5173)
-rem  é¦–æ¬¡è¿è¡Œä¼šè‡ªåŠ¨åˆ›å»ºåŽç«¯è™šæ‹ŸçŽ¯å¢ƒå¹¶å®‰è£…ä¾èµ–ã€å®‰è£…å‰ç«¯ä¾èµ–
+rem  med-scribe Ò»¼üÆô¶¯£¨Windows£©
+rem  ´Ó¸É¾»¿ËÂ¡µ½ä¯ÀÀÆ÷¿ÉÓÃ£º
+rem    1. ´´½¨ºó¶ËÐéÄâ»·¾³ backend\.venv ²¢°²×°ÒÀÀµ£¨Ê§°Ü×Ô¶¯¸ÄÓÃÇå»ª¾µÏñ£©
+rem    2. °²×°Ç°¶ËÒÀÀµ£¨Ê§°Ü×Ô¶¯¸ÄÓÃ npmmirror ¾µÏñ£©²¢×öÊ×´Î¹¹½¨×Ô¼ì
+rem    3. Æô¶¯ºó¶Ë FastAPI£¨http://127.0.0.1:8000£©ÓëÇ°¶Ë Vite£¨http://localhost:5173£©
+rem    4. µÈÁ½¸ö·þÎñ¾ÍÐ÷ºó×Ô¶¯´ò¿ªä¯ÀÀÆ÷
+rem  Ç°Ìá£ºWindows ÖÐÎÄ»·¾³£¨¿ØÖÆÌ¨´úÂëÒ³ 936£©¡¢Python 3.11+¡¢Node.js 20+
+rem  Í£Ö¹·þÎñ£º¹Ø±Õµ¯³öµÄ¡°med-scribe ºó¶Ë / Ç°¶Ë¡±Á½¸öÃüÁîÐÐ´°¿Ú¡£
+rem  ×¢£º±¾ÎÄ¼þÎª GBK ±àÂë£¬ÎðÒÔ UTF-8 ±£´æ£¨ÖÐÎÄ»áÂÒÂë£©¡£
 rem ============================================================
-cd /d %~dp0
+cd /d "%~dp0"
 
 where python >nul 2>nul
 if errorlevel 1 (
-    echo [med-scribe] æœªæ‰¾åˆ° pythonï¼Œè¯·å…ˆå®‰è£… Python 3.11+ å¹¶åŠ å…¥ PATHã€‚
+    echo [med-scribe] Î´ÕÒµ½ python£¬ÇëÏÈ°²×° Python 3.11+ ²¢¼ÓÈë PATH¡£
     pause
     exit /b 1
 )
 where npm >nul 2>nul
 if errorlevel 1 (
-    echo [med-scribe] æœªæ‰¾åˆ° npmï¼Œè¯·å…ˆå®‰è£… Node.js 20+ å¹¶åŠ å…¥ PATHã€‚
+    echo [med-scribe] Î´ÕÒµ½ npm£¬ÇëÏÈ°²×° Node.js 20+ ²¢¼ÓÈë PATH¡£
     pause
     exit /b 1
 )
 
-rem ---------- åŽç«¯ä¾èµ– ----------
-if not exist backend\.venv (
-    echo [med-scribe] åˆ›å»ºåŽç«¯è™šæ‹ŸçŽ¯å¢ƒâ€¦
+rem ---------- ºó¶Ë£ºÐéÄâ»·¾³ + ÒÀÀµ ----------
+if not exist backend\.venv\Scripts\python.exe (
+    echo [med-scribe] ´´½¨ºó¶ËÐéÄâ»·¾³ backend\.venv ¡­
     python -m venv backend\.venv
     if errorlevel 1 (
-        echo [med-scribe] åˆ›å»ºè™šæ‹ŸçŽ¯å¢ƒå¤±è´¥ã€‚
+        echo [med-scribe] ´´½¨ÐéÄâ»·¾³Ê§°Ü£¬ÇëÈ·ÈÏÒÑ°²×° Python 3.11+¡£
         pause
         exit /b 1
     )
 )
-echo [med-scribe] å®‰è£…/æ£€æŸ¥åŽç«¯ä¾èµ–â€¦
-backend\.venv\Scripts\python.exe -m pip install -q -r backend\requirements.txt
+set "PY=%~dp0backend\.venv\Scripts\python.exe"
+echo [med-scribe] °²×°/¼ì²éºó¶ËÒÀÀµ¡­
+"%PY%" -m pip install -q -r backend\requirements.txt
 if errorlevel 1 (
-    echo [med-scribe] åŽç«¯ä¾èµ–å®‰è£…å¤±è´¥ï¼Œè¯·æ£€æŸ¥ç½‘ç»œåŽé‡è¯•ã€‚
-    pause
-    exit /b 1
+    echo [med-scribe] Ä¬ÈÏÔ´°²×°Ê§°Ü£¬¸ÄÓÃÇå»ª¾µÏñÖØÊÔ¡­
+    "%PY%" -m pip install -q -r backend\requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+    if errorlevel 1 (
+        echo [med-scribe] ºó¶ËÒÀÀµ°²×°Ê§°Ü£¬Çë¼ì²éÍøÂçºóÖØÊÔ¡£
+        pause
+        exit /b 1
+    )
 )
 
-rem ---------- å‰ç«¯ä¾èµ– ----------
+rem ---------- Ç°¶Ë£ºÒÀÀµ + Ê×´Î¹¹½¨ ----------
+set "FIRST_INSTALL=0"
 if not exist frontend\node_modules (
-    echo [med-scribe] å®‰è£…å‰ç«¯ä¾èµ–ï¼ˆé¦–æ¬¡å¯èƒ½éœ€è¦å‡ åˆ†é’Ÿï¼‰â€¦
-    cd frontend
+    echo [med-scribe] °²×°Ç°¶ËÒÀÀµ£¬Ê×´Î¿ÉÄÜÐèÒª¼¸·ÖÖÓ¡­
+    pushd frontend
     call npm install
     if errorlevel 1 (
-        echo [med-scribe] å‰ç«¯ä¾èµ–å®‰è£…å¤±è´¥ï¼Œè¯·æ£€æŸ¥ç½‘ç»œåŽé‡è¯•ã€‚
+        echo [med-scribe] Ä¬ÈÏÔ´°²×°Ê§°Ü£¬¸ÄÓÃ npmmirror ¾µÏñÖØÊÔ¡­
+        call npm install --registry=https://registry.npmmirror.com
+        if errorlevel 1 (
+            popd
+            echo [med-scribe] Ç°¶ËÒÀÀµ°²×°Ê§°Ü£¬Çë¼ì²éÍøÂçºóÖØÊÔ¡£
+            pause
+            exit /b 1
+        )
+    )
+    popd
+    set "FIRST_INSTALL=1"
+)
+
+if "%FIRST_INSTALL%"=="1" (
+    echo [med-scribe] Ê×´Î¹¹½¨Ç°¶Ë£¬×Ô¼ì TypeScript ±àÒëÓë´ò°ü¡­
+    pushd frontend
+    call npm run build
+    if errorlevel 1 (
+        popd
+        echo [med-scribe] Ç°¶Ë¹¹½¨Ê§°Ü£¬Çë°ÑÉÏ·½±¨´í·´À¡¸øÎ¬»¤Õß¡£
         pause
         exit /b 1
     )
-    cd ..
+    popd
 )
 
-rem ---------- å¯åŠ¨ ----------
-echo [med-scribe] å¯åŠ¨åŽç«¯ï¼ˆhttp://127.0.0.1:8000ï¼‰â€¦
-start "med-scribe åŽç«¯" cmd /k "cd /d %~dp0backend && .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000"
+rem ---------- Æô¶¯Ç°ºó¶Ë ----------
+echo [med-scribe] Æô¶¯ºó¶Ë£¨http://127.0.0.1:8000£©¡­
+start "med-scribe ºó¶Ë" cmd /k "cd /d backend && .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000"
 
-echo [med-scribe] å¯åŠ¨å‰ç«¯ï¼ˆhttp://localhost:5173ï¼‰â€¦
-start "med-scribe å‰ç«¯" cmd /k "cd /d %~dp0frontend && npm run dev"
+echo [med-scribe] Æô¶¯Ç°¶Ë£¨http://localhost:5173£©¡­
+start "med-scribe Ç°¶Ë" cmd /k "cd /d frontend && npm run dev"
 
-timeout /t 5 /nobreak >nul
-echo [med-scribe] å·²åœ¨æµè§ˆå™¨æ‰“å¼€ http://localhost:5173 ï¼Œå…³é—­å¯¹åº”çª—å£å³å¯åœæ­¢æœåŠ¡ã€‚
+rem ---------- µÈ·þÎñ¾ÍÐ÷ºó´ò¿ªä¯ÀÀÆ÷ ----------
+where curl >nul 2>nul
+if errorlevel 1 (
+    timeout /t 8 /nobreak >nul
+    goto :open_browser
+)
+echo [med-scribe] µÈ´ý·þÎñ¾ÍÐ÷¡­
+set /a WAITED=0
+
+:check_ready
+curl -s -o nul --max-time 2 http://127.0.0.1:8000/api/consultations
+if errorlevel 1 goto :not_ready
+curl -s -o nul --max-time 2 http://localhost:5173/
+if errorlevel 1 goto :not_ready
+goto :open_browser
+
+:not_ready
+set /a WAITED+=1
+if %WAITED% GEQ 60 goto :open_browser
+timeout /t 2 /nobreak >nul
+goto :check_ready
+
+:open_browser
+echo [med-scribe] ÒÑÔÚä¯ÀÀÆ÷´ò¿ª http://localhost:5173 £»Í£Ö¹·þÎñÇë¹Ø±Õ¡°med-scribe ºó¶Ë / Ç°¶Ë¡±Á½¸ö´°¿Ú¡£
 start http://localhost:5173
+exit /b 0
