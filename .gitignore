@@ -1,0 +1,24 @@
+# secrets — never commit keys/tokens
+.env
+.env.*
+*.key
+
+# node
+node_modules/
+dist/
+build/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# os / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# scratch
+.scratch/
