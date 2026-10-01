@@ -246,3 +246,41 @@ class Database:
                     ConsultationStatus.EXTRACTING.value,
                 ),
             )
+
+    def delete_consultation(self, consultation_id: str) -> str | None:
+        """删除问诊及其全部关联数据，返回被删问诊的音频路径（问诊不存在则 None）。
+
+        自动清理所有以 consultation_id 关联该问诊的表（转写分段、
+        病历初稿字段，以及后续票据加入的定稿等），同一事务内删除。
+        """
+        with _connect(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT audio_path FROM consultations WHERE id = ?", (consultation_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            for table in _consultation_linked_tables(conn):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE consultation_id = ?", (consultation_id,)
+                )
+            conn.execute("DELETE FROM consultations WHERE id = ?", (consultation_id,))
+        return row["audio_path"]
+
+
+def _consultation_linked_tables(conn: sqlite3.Connection) -> list[str]:
+    """列出所有含 consultation_id 列的表（不含 consultations 自身）。
+
+    表名来自 sqlite_master 而非用户输入，拼接 SQL 是安全的。
+    """
+    names = [
+        r["name"]
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    ]
+    linked = []
+    for name in names:
+        if name == "consultations":
+            continue
+        columns = conn.execute(f'PRAGMA table_info("{name}")').fetchall()
+        if any(col["name"] == "consultation_id" for col in columns):
+            linked.append(name)
+    return linked

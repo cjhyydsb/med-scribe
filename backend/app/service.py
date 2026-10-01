@@ -45,6 +45,14 @@ class ConsultationService:
         self._executor.submit(self._run_transcription, consultation_id, audio_path)
         return record
 
+    def delete_consultation(self, consultation_id: str) -> bool:
+        """删除问诊的全部数据库记录与磁盘音频文件，返回问诊是否存在。"""
+        audio_path = self._db.delete_consultation(consultation_id)
+        if audio_path is None:
+            return False
+        Path(audio_path).unlink(missing_ok=True)
+        return True
+
     def _run_transcription(self, consultation_id: str, audio_path: Path) -> None:
         """后台任务：pending → transcribing →（transcribed | failed），转写成功后接续抽取。"""
         try:

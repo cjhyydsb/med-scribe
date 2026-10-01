@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
-import { listConsultations } from "../api";
+import { deleteConsultation, listConsultations } from "../api";
 import StatusBadge from "../components/StatusBadge";
 import UploadForm from "../components/UploadForm";
 import type { ConsultationSummary } from "../types";
@@ -28,6 +28,20 @@ export default function ConsultationListPage() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  const handleDelete = useCallback(
+    async (item: ConsultationSummary) => {
+      const confirmed = window.confirm(`确定要删除「${item.audio_file_name}」吗？删除后音频与转写记录将无法恢复。`);
+      if (!confirmed) return;
+      try {
+        await deleteConsultation(item.id);
+        await refresh();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "删除问诊失败");
+      }
+    },
+    [refresh],
+  );
 
   // 有进行中的问诊时定时刷新列表
   const hasActive = items?.some((item) => item.status === "pending" || item.status === "transcribing") ?? false;
@@ -67,6 +81,13 @@ export default function ConsultationListPage() {
                   </td>
                   <td>
                     <Link to={`/consultations/${item.id}`}>查看详情</Link>
+                    <button
+                      type="button"
+                      className="link-button danger"
+                      onClick={() => void handleDelete(item)}
+                    >
+                      删除
+                    </button>
                   </td>
                 </tr>
               ))}
