@@ -62,11 +62,15 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.config import AppConfig
-from app.contracts import draft_validation_errors
+from app.contracts import draft_field_labels, draft_validation_errors
 from app.extraction import DRAFT_FIELD_KEYS, Extractor, TranscriptSegmentWithId
-from app.fake_extractor import FakeExtractor
-from app.pdf_export import FIELD_LABELS
+from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL, build_extractor
 from evals.eval_app import create_eval_app
+from evals.output import dump_json, md_cell
+
+#: 字段中文名：契约 schema description 的派生视图（ADR-0008 唯一源，
+#: 经 app.contracts.draft_field_labels 取，不手抄 pdf_export 的旧映射）。
+FIELD_LABELS = draft_field_labels()
 
 #: 终态集合：draft_ready（初稿就绪）或 failed（转写/抽取任一环节失败）。
 _TERMINAL_STATUSES = frozenset({"draft_ready", "failed"})
@@ -213,6 +217,9 @@ def run_sample(
     script = json.loads(Path(script_path).read_text(encoding="utf-8"))
     sample_id = script.get("id") or Path(script_path).stem
     started = time.perf_counter()
+    if timing is not None:
+        # 逐样本重置耗时记录：本样本未及抽取时不得沿用上一样本的旧值
+        timing.last_call_ms = None
     counters_before = _counter_snapshot(timing) if timing is not None else None
     product: dict = {
         "sample_id": sample_id,
@@ -352,13 +359,6 @@ def walk_first_sample(client: TestClient, product: dict, run_dir: Path) -> dict:
     }
 
 
-def _md_cell(text: object) -> str:
-    """markdown 表格单元格：竖线转义、换行折叠为空格、None 显示为空。"""
-    if text is None:
-        return ""
-    return str(text).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
-
-
 def _check_cell(ok: bool | None) -> str:
     return "通过" if ok else "—"
 
@@ -408,7 +408,7 @@ def render_report(manifest: dict, products: list[dict]) -> str:
         contract = product["contract"]
         stats = product["anchor_stats"] or {}
         if contract is None:
-            verdict = f"失败：{_md_cell(product['error'])}"
+            verdict = f"失败：{md_cell(product['error'])}"
             nonempty = "—"
             schema_ok = anchor_ok = null_ok = None
         else:
@@ -442,11 +442,11 @@ def render_report(manifest: dict, products: list[dict]) -> str:
     for product in products:
         for row in product["fabrication_check"]:
             anchors = "<br>".join(
-                f"[{seg['segment_id']}] {seg['speaker']}：{_md_cell(seg['text'])}"
+                f"[{seg['segment_id']}] {seg['speaker']}：{md_cell(seg['text'])}"
                 for seg in row["anchor_segments"]
             )
             lines.append(
-                f"| {product['sample_id']} | {row['field_label']} | {_md_cell(row['text'])} "
+                f"| {product['sample_id']} | {row['field_label']} | {md_cell(row['text'])} "
                 f"| {anchors} | （待复核） |"
             )
     lines.append("")
@@ -487,8 +487,8 @@ def render_report(manifest: dict, products: list[dict]) -> str:
         durations = product["durations_ms"]
         lines.append(
             f"| {product['sample_id']} "
-            f"| {_md_cell(durations.get('upload_to_draft_ready'))} "
-            f"| {_md_cell(durations.get('extractor_call'))} |"
+            f"| {md_cell(durations.get('upload_to_draft_ready'))} "
+            f"| {md_cell(durations.get('extractor_call'))} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -496,10 +496,6 @@ def render_report(manifest: dict, products: list[dict]) -> str:
 
 #: 跑批默认根目录（gitignored）：data/scripts 剧本、data/gold 金标、data/runs 产物。
 _DATA_DIR = Path(__file__).resolve().parent / "data"
-
-#: ollama 档默认值（与 app.main._default_extractor 的环境变量口径一致）。
-_DEFAULT_BASE_URL = "http://127.0.0.1:11434"
-_DEFAULT_MODEL = "qwen3.6:35b-a3b"
 
 
 def default_run_id(impl: str, model: str | None, now: datetime | None = None) -> str:
@@ -509,27 +505,6 @@ def default_run_id(impl: str, model: str | None, now: datetime | None = None) ->
         tag = re.sub(r"[^0-9A-Za-z._-]+", "-", model).strip("-.")
         return f"{timestamp}-{tag}"
     return f"{timestamp}-{impl}"
-
-
-def build_extractor(impl: str, *, base_url: str | None = None, model: str | None = None) -> Extractor:
-    """按实现名构造抽取器：fake（默认假件）或 ollama（真实 LLM，参数/环境变量给地址与模型）。"""
-    if impl == "fake":
-        return FakeExtractor()
-    if impl == "ollama":
-        from app.ollama_extractor import OllamaExtractor
-
-        return OllamaExtractor(
-            model=model or _DEFAULT_MODEL,
-            base_url=base_url or _DEFAULT_BASE_URL,
-        )
-    raise ValueError(f"未知的抽取实现 {impl!r}，可选值：fake / ollama")
-
-
-def _dump(path: Path, payload: dict) -> None:
-    """确定性 JSON 落盘（UTF-8、无 ASCII 转义，与 evals.sample 产物同风格）。"""
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
 
 
 def run_batch(
@@ -603,7 +578,7 @@ def run_batch(
                     product["first_sample_walk"] = walk_first_sample(client, product, run_dir)
                 except Exception as exc:  # noqa: BLE001 —— 首样本链路失败不拖垮整批
                     product["first_sample_walk"] = {"error": f"首样本编辑定稿导出失败：{exc}"}
-            _dump(run_dir / f"{product['sample_id']}.json", product)
+            dump_json(run_dir / f"{product['sample_id']}.json", product)
             products.append(product)
             manifest["samples"].append(
                 {
@@ -619,7 +594,7 @@ def run_batch(
                 }
             )
 
-    _dump(run_dir / "run.json", manifest)
+    dump_json(run_dir / "run.json", manifest)
     (run_dir / "report.md").write_text(render_report(manifest, products), encoding="utf-8")
     return manifest
 
@@ -635,12 +610,12 @@ def main(argv: list[str] | None = None) -> None:
         help="抽取实现：fake 假件（默认，自测用）/ ollama 真实抽取",
     )
     parser.add_argument(
-        "--base-url", default=os.environ.get("OLLAMA_BASE_URL", _DEFAULT_BASE_URL),
-        help=f"ollama 服务地址（默认 {_DEFAULT_BASE_URL}）",
+        "--base-url", default=os.environ.get("OLLAMA_BASE_URL", DEFAULT_BASE_URL),
+        help=f"ollama 服务地址（默认 {DEFAULT_BASE_URL}）",
     )
     parser.add_argument(
-        "--model", default=os.environ.get("OLLAMA_MODEL", _DEFAULT_MODEL),
-        help=f"ollama 模型名（默认 {_DEFAULT_MODEL}；T5 换模型名跑两批）",
+        "--model", default=os.environ.get("OLLAMA_MODEL", DEFAULT_MODEL),
+        help=f"ollama 模型名（默认 {DEFAULT_MODEL}；T5 换模型名跑两批）",
     )
     parser.add_argument("--scripts-dir", type=Path, default=_DATA_DIR / "scripts",
                         help="剧本目录（默认 evals/data/scripts）")

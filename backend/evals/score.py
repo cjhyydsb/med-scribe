@@ -32,7 +32,8 @@
     含否认表述（否认/无/未有/未见/没有/不 + ≤6 字 + 「过敏」，或「过敏史…无/否认」）
       → 模型应 null：null = 命中；非空 = 错并计编造
     含肯定过敏表述 → 模型应非空且文本含 gold 过敏原（过敏原 = 「过敏」前 ≤4 字
-      剥连接词）：全部含 = 命中；部分含或仅提及「过敏」= 部分；null = 错（遗漏）
+      剥连接词）：全部含 = 命中；部分含或仅提及「过敏」= 部分（gold 肯定过敏但
+      过敏原提取失败时，模型仅提及「过敏」也落部分档）；null = 错（遗漏）
     既往史为空或无过敏表述 → 不评（不计入命中率分母）
   样本级跳过：status ≠ draft_ready / draft 为 null / gold 整体缺失 → 整样本不评
 
@@ -49,8 +50,13 @@ import json
 import re
 from pathlib import Path
 
+from app.contracts import draft_field_labels
 from app.extraction import DRAFT_FIELD_KEYS
-from app.pdf_export import FIELD_LABELS
+from evals.output import dump_json, md_cell
+
+#: 字段中文名：契约 schema description 的派生视图（ADR-0008 唯一源，
+#: 经 app.contracts.draft_field_labels 取，不手抄 pdf_export 的旧映射）。
+FIELD_LABELS = draft_field_labels()
 
 #: gold 报告中文键 → 初稿字段键（六字段自动比对映射）。
 GOLD_KEY_TO_FIELD: dict[str, str] = {
@@ -182,6 +188,8 @@ def analyze_allergy(past_history_text: str | None) -> dict:
     """从 gold 既往史拆分过敏史参照：denied（应 null）/ affirmed（应含过敏原）/ None。
 
     过敏原 = 肯定表述中「过敏」前 ≤4 字剥连接词（如「对青霉素过敏」→ 青霉素）。
+    肯定表述但过敏原提取失败（前缀全是连接词等）时仍返回 affirmed（allergens 为空），
+    由评分侧按「模型仅提及过敏 = 部分」降档处理，不静默降为「不评」。
     同时含否认与肯定表述时以肯定为准（宁可多报待人工复核，不吞过敏原）。
     """
     text = normalize_text(past_history_text)
@@ -203,7 +211,8 @@ def analyze_allergy(past_history_text: str | None) -> dict:
         if allergen:
             allergens.append(allergen)
         affirm_evidence.append(text[max(0, idx - 6) : idx + 6])
-    if allergens:
+    if affirm_evidence:
+        # 肯定表述即 affirmed（含正则未提取到过敏原的情形，评分侧按「仅提及过敏=部分」降档）
         mode = "affirmed"
     elif negation_evidence:
         mode = "denied"
@@ -337,7 +346,7 @@ def _score_allergy_field(model_value: dict | None, past_gold_text: str | None) -
     allergens = reference["allergens"]
     if model_empty:
         return _field_result(
-            "allergy_history", VERDICT_MISS, "过敏史·gold含过敏原·模型null（遗漏）",
+            "allergy_history", VERDICT_MISS, "过敏史·gold肯定过敏·模型null（遗漏）",
             gold_text=past_gold_text, model_text=model_text, allergens=allergens,
         )
     matched = [allergen for allergen in allergens if allergen in model_norm]
@@ -350,7 +359,8 @@ def _score_allergy_field(model_value: dict | None, past_gold_text: str | None) -
         )
     if not allergens and _ALLERGY_KEYWORD in model_norm:
         return _field_result(
-            "allergy_history", VERDICT_HIT, "过敏史·gold肯定过敏但未提取到过敏原·模型提及过敏",
+            "allergy_history", VERDICT_PARTIAL,
+            "过敏史·gold肯定过敏但未提取到过敏原·模型仅提及过敏（部分）",
             gold_text=past_gold_text, model_text=model_text,
             allergens=allergens, matched_allergens=[],
         )
@@ -567,13 +577,6 @@ def score_run(run_dir: Path) -> dict:
 # ---- 人工过目表格（markdown） ----
 
 
-def _md_cell(text: object) -> str:
-    """markdown 表格单元格：竖线转义、换行折叠为空格、None 显示为（null）。"""
-    if text is None:
-        return "（null）"
-    return str(text).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
-
-
 def _pct(value: float | None) -> str:
     return "—" if value is None else f"{value:.1%}"
 
@@ -604,7 +607,7 @@ def render_markdown(payload: dict) -> str:
         f"- **通用（{('、'.join(GOLD_KEY_TO_FIELD))} → 对应初稿字段）**：gold 为空"
         f"（缺键/null/空白/空表述「{'、'.join(sorted(EMPTY_GOLD_TEXTS - {''}))}」）→ 模型应 "
         "null：null=命中，非空=错并计编造；gold 非空 → 模型 null=错（遗漏），双非空做文本比对",
-        f"- **文本比对三档**：归一化（{_md_cell(rules_doc()['text_normalization'])}）后按"
+        f"- **文本比对三档**：归一化（{md_cell(rules_doc()['text_normalization'])}）后按"
         f"贪心最长公共子串切重叠块（每块 ≥ {CHUNK_MIN_CHARS} 字）——覆盖度 ≥ "
         f"{HIT_COVERAGE_MIN:.2f} 且精确度 ≥ {HIT_PRECISION_MIN:.2f} 为**命中**；"
         f"覆盖度 ≥ {PARTIAL_COVERAGE_MIN:.2f} 为**部分**；否则为**错**。"
@@ -667,7 +670,7 @@ def render_markdown(payload: dict) -> str:
         for row in summary["fabrications"]:
             lines.append(
                 f"| {row['sample_id']} | {row['disease']} | {row['field_label']} "
-                f"| {_md_cell(row['model_text'])} | {_md_cell(row['rule'])} |"
+                f"| {md_cell(row['model_text'])} | {md_cell(row['rule'])} |"
             )
     else:
         lines.append("| （无） | | | | |")
@@ -685,7 +688,7 @@ def render_markdown(payload: dict) -> str:
         if not sample["scored"]:
             lines.append(
                 f"| {sample['sample_id']} | {sample['disease']} | （整样本） | "
-                f"{VERDICT_SKIP} | {_md_cell(sample['skip_reason'])} | | | | |"
+                f"{VERDICT_SKIP} | {md_cell(sample['skip_reason'])} | | | | |"
             )
             continue
         for field in sample["fields"]:
@@ -694,8 +697,8 @@ def render_markdown(payload: dict) -> str:
                 evidence += f"；重叠内容：{'、'.join(field['overlap_chunks'])}"
             lines.append(
                 f"| {sample['sample_id']} | {sample['disease']} | {field['field_label']} "
-                f"| {field['verdict']} | {_md_cell(evidence)} "
-                f"| {_md_cell(field['gold_text'])} | {_md_cell(field['model_text'])} | | |"
+                f"| {field['verdict']} | {md_cell(evidence)} "
+                f"| {md_cell(field['gold_text'])} | {md_cell(field['model_text'])} | | |"
             )
     lines.append("")
     return "\n".join(lines)
@@ -704,9 +707,7 @@ def render_markdown(payload: dict) -> str:
 def write_scores(run_dir: Path, payload: dict) -> None:
     """评分产物写回 run 目录：scores.json（机器可读）+ scores.md（人工过目）。"""
     run_dir = Path(run_dir)
-    (run_dir / "scores.json").write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    dump_json(run_dir / "scores.json", payload)
     (run_dir / "scores.md").write_text(render_markdown(payload), encoding="utf-8")
 
 

@@ -28,6 +28,24 @@ def load_draft_schema() -> dict:
         return json.load(f)
 
 
+@lru_cache(maxsize=1)
+def draft_field_labels() -> dict[str, str]:
+    """字段键 → 字段中文名（如 chief_complaint → 主诉）。
+
+    唯一源是契约 schema 各字段 property 的 description（ADR-0008）；
+    字段缺 description 视为契约漂移，直接抛错（fail fast），
+    不静默回退到任何手抄映射。返回缓存共享，调用方不得原地修改。
+    """
+    labels: dict[str, str] = {}
+    for key, prop in load_draft_schema().get("properties", {}).items():
+        if not isinstance(prop, dict) or not prop.get("description"):
+            raise DraftContractError(
+                f"契约字段 {key} 缺少 description（字段中文名唯一源，ADR-0008）"
+            )
+        labels[key] = prop["description"]
+    return labels
+
+
 def inline_schema_refs(schema: dict) -> dict:
     """把本地 $defs/$ref 递归内联展开成 Ollama format 可用的朴素 schema。
 
