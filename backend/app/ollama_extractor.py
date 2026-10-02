@@ -1,0 +1,173 @@
+"""Ollama 真实抽取实现：经既有 Extractor 端口注入，替换 FakeExtractor。
+
+设计要点（docs/integration.md「替换为 Ollama 真实现的步骤清单」、
+docs/research/ollama-structured-output.md）：
+- 走 ollama Python 库原生 API（不走 OpenAI 兼容层，ADR-0006）；
+- format = 契约（draft.schema.json）的程序化内联展开视图（ADR-0008 唯一源，
+  $defs/$ref 在 app.contracts.inline_schema_refs 展开，无第二份手抄 schema）；
+- schema 同时作为文本进 prompt（官方建议，双保险）；
+- options temperature 0（抽取任务确定性优先）；
+- 传输层可注入：构造参数 transport 传 chat 可调用，默认指向 ollama 库
+  Client(host=base_url).chat —— mock 测试不打真服务器；
+- 锚点校验：模型输出的分段编号逐个对照输入分段真实 id，不实者剔除；
+  锚点全被剔除的字段降为 null 并累计计数（供评测报告读取）。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Callable
+
+from app.contracts import load_ollama_format_schema, validate_draft_payload
+from app.extraction import DRAFT_FIELD_KEYS, Draft, DraftFieldValue, TranscriptSegmentWithId
+
+logger = logging.getLogger(__name__)
+
+#: chat 可调用类型：ollama Client.chat(**kwargs) -> ChatResponse。
+ChatCallable = Callable[..., Any]
+
+_DEFAULT_BASE_URL = "http://127.0.0.1:11434"
+
+# think 与 format 的组合结论（真机冒烟后写死；冒烟顺序见笔记§4：
+# 先不带 think → think=False → system 尾部 /no_think 软开关）：
+# 冒烟记录（2026-10-02，Ollama 服务端 0.35.0，模型 qwen3.6:35b-a3b，RTX 4080S 32GB）：
+# 组合 A「请求不带 think 键」首个产出合法 JSON 且过契约（首跑 165.8s 含模型加载，
+# 响应含 message.thinking 字段——模型确实思考了，但 grammar 约束保证 content 仍是
+# 严格符合 schema 的 JSON，思考文本走独立字段不污染 content），按"取第一个成功组合"
+# 的既定顺序选定 A，不再加 think=False（该组合在部分版本会破坏 format，笔记§4），
+# 也不用 /no_think 软开关。锚点全部真实（removed=0），未提及字段正确输出 null。
+_THINK_MODE: str | None = None  # None=请求不带 think 键；"think_false"=think=False；"no_think"=软开关
+
+
+class OllamaExtractionError(ValueError):
+    """Ollama 抽取失败：模型输出无法解析为契约初稿。"""
+
+
+def _default_transport(base_url: str) -> ChatCallable:
+    """默认传输层：ollama 库原生 Client.chat。延迟导入，fake 档无需安装 ollama。"""
+    from ollama import Client
+
+    return Client(host=base_url).chat
+
+
+def _build_system_prompt() -> str:
+    schema_text = json.dumps(load_ollama_format_schema(), ensure_ascii=False, indent=2)
+    prompt = (
+        "你是门诊病历抽取引擎。从医生-患者问诊转写中抽取病历初稿的 8 个字段"
+        "（主诉/现病史/既往史/过敏史/查体/辅助检查/诊断/处理意见）。\n"
+        "规则：\n"
+        "1. 只依据转写内容抽取，禁止按医学常识编造：对话未提及的字段一律输出 null。\n"
+        "2. 转写分段带编号（形如 [3]）：每个非空字段必须在 anchor_segment_ids 中给出"
+        "支持该字段的转写分段编号，且只能使用输入中出现过的编号。\n"
+        "3. 转写中的说话人标记（医生/患者/其他）仅供参考，不作为字段归属的唯一依据。\n"
+        "4. 字段文本沿用转写原文措辞，可做轻度摘要归一，不得添加转写中没有的信息。\n"
+        "输出必须严格遵守以下 JSON Schema：\n" + schema_text
+    )
+    if _THINK_MODE == "no_think":  # Qwen3 chat template 软开关（笔记§3 方法 2）
+        prompt += "\n/no_think"
+    return prompt
+
+
+def _build_user_prompt(segments: list[TranscriptSegmentWithId]) -> str:
+    lines = [f"[{seg.id}] {seg.speaker}: {seg.text}" for seg in segments]
+    return "请从以下带编号的问诊转写分段中抽取病历初稿：\n" + "\n".join(lines)
+
+
+def _coerce_anchor_id(entry: object) -> int | None:
+    """锚点编号宽松转换：int 直取，纯数字字符串转 int，其余（含 bool）视为无效。"""
+    if isinstance(entry, bool):
+        return None
+    if isinstance(entry, int):
+        return entry
+    if isinstance(entry, str) and entry.strip().lstrip("-").isdigit():
+        return int(entry.strip())
+    return None
+
+
+class OllamaExtractor:
+    """真实 Extractor：Ollama 结构化输出抽取病历初稿。
+
+    计数器（实例级累计，供评测报告读取）：
+    - dropped_anchor_field_count：锚点全被剔除而降为 null 的字段个数；
+    - removed_anchor_id_count：被剔除的不实分段编号总个数。
+    """
+
+    def __init__(
+        self,
+        model: str,
+        base_url: str = _DEFAULT_BASE_URL,
+        transport: ChatCallable | None = None,
+    ) -> None:
+        self._model = model
+        self._base_url = base_url
+        self._transport = transport
+        self.dropped_anchor_field_count = 0
+        self.removed_anchor_id_count = 0
+
+    def extract(self, segments: list[TranscriptSegmentWithId]) -> Draft:
+        if not segments:
+            # 无转写分段：无从抽取，全字段未提及（不浪费一次模型调用）
+            return Draft.empty()
+
+        transport = self._transport or _default_transport(self._base_url)
+        self._transport = transport
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": _build_system_prompt()},
+                {"role": "user", "content": _build_user_prompt(segments)},
+            ],
+            "format": load_ollama_format_schema(),
+            "options": {"temperature": 0},
+        }
+        if _THINK_MODE == "think_false":  # 与 format 组合在部分版本有 bug（笔记§4），冒烟后才启用
+            kwargs["think"] = False
+        response = transport(**kwargs)
+        data = self._parse_content(response)
+        return self._build_draft(data, {seg.id for seg in segments})
+
+    @staticmethod
+    def _parse_content(response: Any) -> dict:
+        content = getattr(getattr(response, "message", None), "content", None)
+        if not isinstance(content, str) or not content.strip():
+            raise OllamaExtractionError(f"模型未返回文本内容：{content!r}")
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError as exc:
+            logger.warning("模型输出不是合法 JSON：%r", content[:200])
+            raise OllamaExtractionError(f"初稿模型输出不是合法 JSON：{exc}") from exc
+        if not isinstance(data, dict):
+            raise OllamaExtractionError(f"初稿模型输出不是 JSON 对象：{type(data).__name__}")
+        return data
+
+    def _build_draft(self, data: dict, known_ids: set[int]) -> Draft:
+        fields: dict[str, DraftFieldValue | None] = {}
+        for key in DRAFT_FIELD_KEYS:
+            value = data.get(key)
+            if value is None:
+                fields[key] = None
+                continue
+            if not isinstance(value, dict):
+                raise OllamaExtractionError(f"字段 {key} 的模型输出不是对象：{value!r}")
+            text = value.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise OllamaExtractionError(f"字段 {key} 的 text 为空或不是字符串")
+            anchors: list[int] = []
+            for entry in value.get("anchor_segment_ids") or []:
+                anchor = _coerce_anchor_id(entry)
+                if anchor is None or anchor not in known_ids:
+                    self.removed_anchor_id_count += 1
+                    continue
+                if anchor not in anchors:
+                    anchors.append(anchor)
+            if not anchors:
+                # 锚点全被剔除：字段文本失去依据，降为 null 并计数（ADR-0004）
+                self.dropped_anchor_field_count += 1
+                fields[key] = None
+                continue
+            fields[key] = DraftFieldValue(text=text, anchor_segment_ids=tuple(anchors))
+
+        draft = Draft(fields)
+        validate_draft_payload(draft.to_payload())  # 出口前自校验，违规即抛错落 failed
+        return draft
