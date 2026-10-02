@@ -36,11 +36,17 @@ DEFAULT_PER_DISEASE = 2
 _SAMPLE_ID_PREFIX = "imcs21-dev"
 
 
-def select_records(records: dict[str, dict], *, per_disease: int, seed: int) -> list[dict]:
+def select_records(
+    records: dict[str, dict], *, per_disease: int, seed: int,
+    prefix: str = _SAMPLE_ID_PREFIX,
+) -> list[dict]:
     """按疾病分层抽样：疾病名排序遍历，每病取 per_disease 条（seeded）。
 
     records 为 dev.json 顶层 {source_id: record} 映射；返回按 (疾病, 抽样)
     顺序排列的条目列表，含 sample_id / source_id / disease / record。
+    prefix 只影响 sample_id 前缀（#30 确认批用独立前缀区分采样集，从 0001
+    重新编号），不影响抽样本身（同 seed 同 per_disease 的 source_id 与默认
+    前缀一致）。
     """
     by_disease: dict[str, list[str]] = {}
     for source_id, record in records.items():
@@ -60,7 +66,7 @@ def select_records(records: dict[str, dict], *, per_disease: int, seed: int) -> 
         for source_id in rng.sample(source_ids, per_disease):
             selected.append(
                 {
-                    "sample_id": f"{_SAMPLE_ID_PREFIX}-{len(selected) + 1:04d}",
+                    "sample_id": f"{prefix}-{len(selected) + 1:04d}",
                     "source_id": source_id,
                     "disease": disease,
                     "record": records[source_id],
@@ -123,6 +129,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--per-disease", type=int, default=DEFAULT_PER_DISEASE, help="每疾病抽样条数（默认 2）"
     )
+    parser.add_argument(
+        "--prefix", default=_SAMPLE_ID_PREFIX,
+        help=f"sample_id 前缀（默认 {_SAMPLE_ID_PREFIX}）。#30 确认批等独立采样集用"
+             "独立前缀（如 imcs21-confirm）区分 ID 空间；配合 --out 独立目录使用，"
+             "避免与默认 dev 集混批（evals.run 按剧本目录全量 glob）",
+    )
     data_dir = Path(__file__).resolve().parent / "data"
     parser.add_argument("--out", type=Path, default=data_dir, help="产物目录（默认 evals/data）")
     parser.add_argument(
@@ -137,7 +149,9 @@ def main(argv: list[str] | None = None) -> None:
     clone_dir = args.clone_dir or args.out / "imcs21"
     dev_json = _ensure_dev_json(args.dev_json, clone_dir, args.repo_url)
     records = json.loads(dev_json.read_text(encoding="utf-8"))
-    selected = select_records(records, per_disease=args.per_disease, seed=args.seed)
+    selected = select_records(
+        records, per_disease=args.per_disease, seed=args.seed, prefix=args.prefix
+    )
     write_products(selected, args.out)
 
     diseases = sorted({item["disease"] for item in selected})

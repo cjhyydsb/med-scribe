@@ -1,0 +1,3 @@
+# 评分第二口径（语义）升为准确率主口径
+
+字段准确率的主口径由字符重合度确定判（evals.score，第一口径）升为语义判定口径（evals.score_semantic，第二口径，判定 prompt judge-v2）：双非空字段由本地 LLM 判定层按语义判「命中/部分/错」并产出两侧实体集与匹配对证据，null 纪律（gold 空/null 语义、过敏史拆分、查体规则）沿用确定判。理由：字符口径系统性低估同义改写（确认批 100 条上 v1 判「错」被语义口径回收为命中/部分 102 条，主读数差 +12.9pp，见 docs/research/confirm-batch-100-2026-10-03.md），且顶刊口径（i2b2/n2c2 的 strict/relaxed 双报告）以语义宽松口径为主读数；幻觉率（per-entry）与实体 relaxed micro-F1 也只有判定层才能产出。第一口径不删除：保留为严格口径与确定层基座（第二口径内嵌复用其判定与分母），三类口径在 scores-v2.* 并列落盘。代价是主口径引入 LLM 判定层方差——以 temperature 0、JSON Schema 约束输出、判定缓存幂等（judge-v2-cache.json 按版本分区）、矛盾处置链与人工改判列控制；跨判定 prompt 版本的数字不可比（judge-v1 → judge-v2 属标尺变化）。EMRModel F1 88.1% 为长度加权字段级 F1、字段内匹配规则未说明的不可复现口径，不作为本口径物标。
