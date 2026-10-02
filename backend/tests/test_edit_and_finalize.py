@@ -96,14 +96,16 @@ def test_edit_rejected_outside_draft_ready(make_client):
         )
         cid = upload.json()["id"]
         wait_for_status(client, cid, {"extracting"})
-        gated.release.set()
 
+        # 抽取假件仍阻塞在 extract 中，状态稳定停在 extracting，PUT 必得 409；
+        # （先 PUT 后 release——先放行会让状态推进到 draft_ready，PUT 变 200）
         resp = client.put(
             f"/api/consultations/{cid}/draft-fields/chief_complaint",
             json={"text": "改一改"},
         )
         assert resp.status_code == 409
         assert "初稿" in resp.json()["detail"] or "draft_ready" in resp.json()["detail"]
+        gated.release.set()
 
     # 问诊不存在 → 404
     with make_client() as client:
