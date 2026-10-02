@@ -6,12 +6,16 @@
 
 用法（backend/ 目录）：
 
+    # 先设连接参数（无敏感默认值，缺省为占位符，不指向任何真实服务器）：
+    export TUNNEL_HOST=<服务器地址> TUNNEL_PORT=<SSH端口> \
+           TUNNEL_USER=<用户名> TUNNEL_PASSWORD=<密码>
     .venv/bin/python -m evals.tunnel                # 默认本机 127.0.0.1:11434
     .venv/bin/python -m evals.tunnel --port 211434  # 本机端口被占时换端口
     .venv/bin/python -m evals.tunnel --check        # 只探测连通性（/api/version）后退出
 
-连接参数默认读环境变量 TUNNEL_HOST / TUNNEL_PORT / TUNNEL_USER / TUNNEL_PASSWORD，
-也可用命令行参数覆盖；密码建议走环境变量，命令行参数仅供临时调试。
+连接参数读环境变量 TUNNEL_HOST / TUNNEL_PORT / TUNNEL_USER / TUNNEL_PASSWORD
+（默认值为占位符，真实租用服务器坐标不进仓库），也可用命令行参数覆盖；
+密码无默认值，必须经环境变量或 --password 给出。
 依赖：paramiko（仅评测机安装，非产品依赖）。
 """
 
@@ -27,9 +31,10 @@ from pathlib import Path
 import paramiko
 from paramiko.channel import Channel
 
-DEFAULT_HOST = "connect.westc.seetacloud.com"
-DEFAULT_SSH_PORT = 38068
-DEFAULT_USER = "root"
+#: SSH 连接默认值一律为占位符（真实服务器坐标经 TUNNEL_HOST/TUNNEL_PORT/TUNNEL_USER 传入）。
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_SSH_PORT = 22222
+DEFAULT_USER = "example"
 #: 远端 Ollama 监听地址（服务器自身回环，不对外）。
 REMOTE_HOST = "127.0.0.1"
 REMOTE_PORT = 11434
