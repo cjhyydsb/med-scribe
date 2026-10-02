@@ -1,0 +1,514 @@
+"""评测 harness（evals.run）测试：mock 层驱动全流程，不打真服务器。
+
+被测缝：
+- evals.run —— 跑批 harness：TestClient + create_eval_app 走产品真实状态机，
+  逐样本结构化落盘产物 JSON、首样本编辑定稿导出 PDF、报告骨架渲染
+- 抽取实现经注入：假件（FakeExtractor）与 mock 传输层的 OllamaExtractor
+- app.contracts.draft_validation_errors —— 契约校验明细（见 test_extractor_contract）
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import AppConfig
+from app.extraction import DRAFT_FIELD_KEYS
+from app.fake_extractor import FakeExtractor
+from evals.eval_app import create_eval_app
+from evals.run import RunMeta, TimingExtractor, run_sample
+
+SCRIPT_SEGMENTS = [
+    {"speaker": "医生", "text": "您好，孩子哪里不舒服？"},
+    {"speaker": "患者", "text": "咳嗽三天了，晚上厉害，还有点发烧。"},
+    {"speaker": "医生", "text": "有痰吗？我量一下体温，再听听肺部。"},
+    {"speaker": "患者", "text": "白痰不多，精神还行。"},
+]
+
+GOLD_REPORT = {
+    "主诉": "咳嗽3天",
+    "现病史": "咳嗽三天，夜间加重，伴发热",
+    "辅助检查": "暂无",
+    "既往史": "无特殊",
+    "诊断": "急性支气管炎",
+    "建议": "对症治疗",
+}
+
+
+def write_script(scripts_dir: Path, name: str, segments=None) -> Path:
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "id": name,
+        "source_id": "00000001",
+        "disease": "小儿咳嗽",
+        "segments": segments if segments is not None else SCRIPT_SEGMENTS,
+    }
+    path = scripts_dir / f"{name}.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def write_gold(gold_dir: Path, name: str, report=None) -> Path:
+    gold_dir.mkdir(parents=True, exist_ok=True)
+    payload = {"id": name, "source_id": "00000001", "disease": "小儿咳嗽",
+               "report": report if report is not None else GOLD_REPORT}
+    path = gold_dir / f"{name}.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def make_client(tmp_path, scripts_dir, extractor) -> TestClient:
+    config = AppConfig(db_path=tmp_path / "eval.db", audio_dir=tmp_path / "audio")
+    return TestClient(create_eval_app(config, scripts_dir, extractor))
+
+
+RUN_META = RunMeta(run_id="run-test", impl="fake", model=None, base_url=None)
+
+
+# ---------- 切片 1：假件实现单样本全流程 → 结构化产物 JSON ----------
+
+
+def test_run_sample_fake_impl_reaches_draft_ready_with_structured_product(tmp_path):
+    """假件抽取走真实状态机到 draft_ready，产物 JSON 结构完整（T4 离线重算的输入）。"""
+    scripts_dir = tmp_path / "scripts"
+    script = write_script(scripts_dir, "imcs21-dev-0001")
+    write_gold(tmp_path / "gold", "imcs21-dev-0001")
+    extractor = TimingExtractor(FakeExtractor())
+
+    with make_client(tmp_path, scripts_dir, extractor) as client:
+        product = run_sample(
+            client, script, run_meta=RUN_META, gold_dir=tmp_path / "gold", timing=extractor
+        )
+
+    # 元信息
+    assert product["sample_id"] == "imcs21-dev-0001"
+    assert product["source_id"] == "00000001"
+    assert product["disease"] == "小儿咳嗽"
+    assert product["run_id"] == "run-test"
+    assert product["impl"] == "fake"
+    assert product["status"] == "draft_ready"
+    assert product["consultation_id"]
+
+    # 初稿 8 字段恒在（FakeExtractor 规则：主诉/现病史/查体非空，其余 null）
+    draft = product["draft"]
+    assert set(draft) == set(DRAFT_FIELD_KEYS)
+    assert draft["chief_complaint"] is not None
+    assert draft["past_history"] is None
+
+    # 契约校验明细：schema / 锚点 / null 语义三项全过
+    contract = product["contract"]
+    assert contract["schema"]["ok"] and contract["schema"]["errors"] == []
+    assert contract["anchors"]["ok"] and contract["anchors"]["errors"] == []
+    assert contract["null_semantics"]["ok"] and contract["null_semantics"]["errors"] == []
+    assert contract["valid"] is True
+
+    # 编造核对清单：只列非空字段，字段文本与锚点分段原文并排
+    rows = product["fabrication_check"]
+    assert [row["field_key"] for row in rows] == [
+        "chief_complaint", "present_illness", "physical_examination"
+    ]
+    assert rows[0]["field_label"] == "主诉"
+    assert rows[0]["text"] == draft["chief_complaint"]["text"]
+    anchor = rows[0]["anchor_segments"][0]
+    seg_ids = {seg["id"] for seg in product["segments"]}
+    assert anchor["segment_id"] in seg_ids
+    assert anchor["speaker"] == "患者"
+    assert anchor["text"] == SCRIPT_SEGMENTS[1]["text"]
+
+    # 转写分段全量落盘（T4 离线重算的依据）与 gold 副本
+    assert len(product["segments"]) == len(SCRIPT_SEGMENTS)
+    assert product["gold"]["report"] == GOLD_REPORT
+
+    # 耗时（毫秒，非负）
+    assert product["durations_ms"]["upload_to_draft_ready"] >= 0
+    assert product["durations_ms"]["extractor_call"] >= 0
+
+
+def test_run_sample_without_gold_records_null(tmp_path):
+    """gold 缺失不阻断跑批：产物 gold 字段为 null。"""
+    scripts_dir = tmp_path / "scripts"
+    script = write_script(scripts_dir, "imcs21-dev-0002")
+
+    with make_client(tmp_path, scripts_dir, FakeExtractor()) as client:
+        product = run_sample(client, script, run_meta=RUN_META, gold_dir=tmp_path / "gold")
+
+    assert product["status"] == "draft_ready"
+    assert product["gold"] is None
+
+
+def test_run_sample_records_failed_status_and_error_without_raising(tmp_path):
+    """抽取器抛错 → 问诊落 failed：产物记录状态与错误消息，跑批不中断。"""
+
+    class BrokenExtractor:
+        def extract(self, segments):
+            raise RuntimeError("模型服务不可用")
+
+    scripts_dir = tmp_path / "scripts"
+    script = write_script(scripts_dir, "imcs21-dev-0003")
+
+    with make_client(tmp_path, scripts_dir, BrokenExtractor()) as client:
+        product = run_sample(client, script, run_meta=RUN_META)
+
+    assert product["status"] == "failed"
+    assert "初稿生成失败" in product["error"]
+    assert product["draft"] is None
+    assert product["contract"] is None
+    assert product["fabrication_check"] == []
+
+
+# ---------- 首条样本：编辑 → 定稿 → 导出 PDF ----------
+
+
+def test_walk_first_sample_fills_first_null_field_finalizes_and_exports_pdf(tmp_path):
+    """首样本编辑工作副本（补填第一个「对话未提及」字段）→ 定稿 → PDF 落 run 目录。"""
+    from evals.run import walk_first_sample
+
+    scripts_dir = tmp_path / "scripts"
+    write_script(scripts_dir, "imcs21-dev-0001")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+
+    with make_client(tmp_path, scripts_dir, FakeExtractor()) as client:
+        product = run_sample(client, scripts_dir / "imcs21-dev-0001.json", run_meta=RUN_META)
+        walk = walk_first_sample(client, product, run_dir)
+
+    # 假件初稿非空字段为主诉/现病史/查体 → 第一个 null 字段是既往史，评测手填补上
+    assert walk["edited_field_key"] == "past_history"
+    assert walk["edited_text"]
+    assert walk["finalized"] is True
+
+    # 定稿差异只含被编辑字段：初稿 null → 定稿手填文本
+    assert walk["diff"] == [
+        {"field_key": "past_history", "draft_text": None, "final_text": walk["edited_text"]}
+    ]
+
+    # PDF 落盘且为合法 PDF
+    pdf_path = run_dir / walk["pdf_file"]
+    assert walk["pdf_file"] == "imcs21-dev-0001.pdf"
+    assert pdf_path.read_bytes()[:5] == b"%PDF-"
+    assert walk["pdf_size_bytes"] == pdf_path.stat().st_size
+
+
+def test_walk_first_sample_falls_back_when_no_null_field(tmp_path):
+    """八个字段全非空时回退：对第一个非空字段原文本重放（仍走 PUT → 定稿 → 导出）。"""
+    from evals.run import walk_first_sample
+
+    all_fields_segments = [
+        {"speaker": "患者", "text": "咳嗽三天了，还有点发烧。"},
+        {"speaker": "患者", "text": "咳嗽、白痰，在家量体温 37.8 度。"},
+        {"speaker": "患者", "text": "既往体健，没有慢性病，也没做手术。"},
+        {"speaker": "患者", "text": "青霉素过敏。"},
+        {"speaker": "医生", "text": "我给你量个体温，听听肺部，咽部看一下。"},
+        {"speaker": "医生", "text": "先查个血常规，拍个胸片。"},
+        {"speaker": "医生", "text": "考虑急性上呼吸道感染。"},
+        {"speaker": "医生", "text": "开点药，多喝水，三天后复诊。"},
+    ]
+    scripts_dir = tmp_path / "scripts"
+    write_script(scripts_dir, "imcs21-dev-0002", segments=all_fields_segments)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+
+    with make_client(tmp_path, scripts_dir, FakeExtractor()) as client:
+        product = run_sample(client, scripts_dir / "imcs21-dev-0002.json", run_meta=RUN_META)
+        walk = walk_first_sample(client, product, run_dir)
+
+    assert product["draft"]["allergy_history"] is not None  # 前置：8 字段确实全非空
+    assert walk["edited_field_key"] == "chief_complaint"
+    assert walk["finalized"] is True
+    assert walk["diff"] == []  # 原文本重放：无实质差异
+    assert (run_dir / walk["pdf_file"]).read_bytes()[:5] == b"%PDF-"
+
+
+# ---------- 报告骨架 markdown 渲染 ----------
+
+
+def base_manifest(**overrides) -> dict:
+    manifest = {
+        "run_id": "run-test",
+        "created_at": "2026-10-02T12:00:00",
+        "impl": "fake",
+        "model": None,
+        "base_url": None,
+        "scripts_dir": "evals/data/scripts",
+        "gold_dir": "evals/data/gold",
+        "sample_count": 0,
+        "samples": [],
+    }
+    manifest.update(overrides)
+    return manifest
+
+
+def test_render_report_contains_all_skeleton_sections(tmp_path):
+    """报告骨架：契约汇总表、编造核对清单（待医生复核列）、think/format 与
+    35B/8B 占位、耗时统计齐全；单元格内竖线/换行已转义。"""
+    from evals.run import render_report
+
+    tricky_segments = [
+        {"speaker": "医生", "text": "哪里不舒服？"},
+        {"speaker": "患者", "text": "咳嗽三天了|晚上厉害\n还有点发烧。"},
+    ]
+    scripts_dir = tmp_path / "scripts"
+    write_script(scripts_dir, "imcs21-dev-0001", segments=tricky_segments)
+    write_script(scripts_dir, "imcs21-dev-0002")
+
+    products = []
+    with make_client(tmp_path, scripts_dir, FakeExtractor()) as client:
+        for name in ("imcs21-dev-0001", "imcs21-dev-0002"):
+            products.append(
+                run_sample(client, scripts_dir / f"{name}.json", run_meta=RUN_META)
+            )
+
+    manifest = base_manifest(sample_count=len(products))
+    report = render_report(manifest, products)
+
+    # 骨架各节标题与占位齐全
+    assert "# 评测报告（骨架）— run-test" in report
+    assert "## 一、契约校验汇总" in report
+    assert "## 二、编造核对清单" in report
+    assert "think 模式结论" in report and "（待填" in report
+    assert "35B / 8B 对照" in report
+    assert "## 五、耗时统计" in report
+
+    # 契约汇总表：两样本各一行，全过
+    assert "| imcs21-dev-0001 | draft_ready | 通过 | 通过 | 通过 |" in report
+    assert "| imcs21-dev-0002 | draft_ready | 通过 | 通过 | 通过 |" in report
+
+    # 编造核对清单：非空字段行 + 待医生复核列
+    assert "| imcs21-dev-0001 | 主诉 | 咳嗽1周，伴低热 |" in report
+    assert "医生判定" in report and "（待复核）" in report
+    # 锚点分段原文进依据列：竖线转义、换行折叠，带分段号与说话人
+    assert "[2] 患者：咳嗽三天了\\|晚上厉害 还有点发烧。" in report
+    assert "\n还有点发烧" not in report  # 单元格内不得出现裸换行
+
+
+def test_render_report_marks_failed_sample_with_error(tmp_path):
+    """失败样本：契约三列显示 —，结论列带中文错误消息。"""
+    from evals.run import render_report
+
+    scripts_dir = tmp_path / "scripts"
+    script = write_script(scripts_dir, "imcs21-dev-0009")
+
+    class BrokenExtractor:
+        def extract(self, segments):
+            raise RuntimeError("模型服务不可用")
+
+    with make_client(tmp_path, scripts_dir, BrokenExtractor()) as client:
+        product = run_sample(client, script, run_meta=RUN_META)
+
+    report = render_report(base_manifest(sample_count=1), [product])
+
+    assert "| imcs21-dev-0009 | failed | — | — | — |" in report
+    assert "失败：初稿生成失败" in report
+
+
+# ---------- 跑批 run_batch + 命令行入口（假件空跑自测） ----------
+
+
+def test_run_batch_fake_impl_products_and_report(tmp_path):
+    """假件跑批自测：全部剧本 → run 目录（逐样本 JSON、run.json、报告、首样本 PDF）。"""
+    from evals.run import run_batch
+
+    scripts_dir = tmp_path / "scripts"
+    for name in ("imcs21-dev-0001", "imcs21-dev-0002", "imcs21-dev-0003"):
+        write_script(scripts_dir, name)
+    write_gold(tmp_path / "gold", "imcs21-dev-0001")
+    out_root = tmp_path / "runs"
+
+    manifest = run_batch(
+        scripts_dir=scripts_dir,
+        gold_dir=tmp_path / "gold",
+        out_root=out_root,
+        extractor=FakeExtractor(),
+        impl="fake",
+        run_id="run-smoke",
+    )
+
+    run_dir = out_root / "run-smoke"
+    assert manifest["run_id"] == "run-smoke"
+    assert manifest["impl"] == "fake"
+    assert manifest["sample_count"] == 3
+
+    # 逐样本产物 JSON 均落盘且可解析
+    products = []
+    for entry in manifest["samples"]:
+        path = run_dir / entry["result_file"]
+        assert path.is_file()
+        products.append(json.loads(path.read_text(encoding="utf-8")))
+        assert entry["sample_id"] == products[-1]["sample_id"]
+        assert entry["status"] == "draft_ready"
+        assert entry["contract_valid"] is True
+
+    # 仅首条样本走编辑 → 定稿 → 导出，PDF 落 run 目录
+    assert products[0]["first_sample_walk"]["pdf_file"] == "imcs21-dev-0001.pdf"
+    assert (run_dir / "imcs21-dev-0001.pdf").read_bytes()[:5] == b"%PDF-"
+    assert manifest["samples"][0]["pdf_file"] == "imcs21-dev-0001.pdf"
+    assert all(p["first_sample_walk"] is None for p in products[1:])
+
+    # run.json（T4 入口）与报告骨架
+    run_json = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_json == manifest
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    for sample_id in ("imcs21-dev-0001", "imcs21-dev-0002", "imcs21-dev-0003"):
+        assert sample_id in report
+    assert "35B / 8B 对照" in report
+
+
+def test_run_batch_missing_scripts_dir_raises_with_hint(tmp_path):
+    from evals.run import run_batch
+
+    with pytest.raises(FileNotFoundError, match="evals.sample"):
+        run_batch(
+            scripts_dir=tmp_path / "nope",
+            gold_dir=None,
+            out_root=tmp_path / "runs",
+            extractor=FakeExtractor(),
+            impl="fake",
+        )
+
+
+def test_default_run_id_format_includes_impl_and_model_tag():
+    from datetime import datetime
+
+    from evals.run import default_run_id
+
+    now = datetime(2026, 10, 2, 15, 30, 0)
+    assert default_run_id("fake", None, now=now) == "20261002-153000-fake"
+    # 模型名中的非法路径字符替换为连字符
+    assert (
+        default_run_id("ollama", "qwen3.6:35b-a3b", now=now)
+        == "20261002-153000-qwen3.6-35b-a3b"
+    )
+
+
+def test_build_extractor_selects_impl():
+    from app.ollama_extractor import OllamaExtractor
+    from evals.run import build_extractor
+
+    assert isinstance(build_extractor("fake"), FakeExtractor)
+    ollama = build_extractor("ollama", base_url="http://ollama.test:11434", model="qwen3:8b")
+    assert isinstance(ollama, OllamaExtractor)
+    assert ollama._model == "qwen3:8b"
+    assert ollama._base_url == "http://ollama.test:11434"
+    with pytest.raises(ValueError, match="fake / ollama"):
+        build_extractor("gpt-9999")
+
+
+def test_cli_fake_mode_smoke(tmp_path, capsys):
+    """命令行假件空跑自测：python -m evals.run --impl fake 全链路可跑通。"""
+    from evals.run import main
+
+    scripts_dir = tmp_path / "scripts"
+    write_script(scripts_dir, "imcs21-dev-0001")
+    write_script(scripts_dir, "imcs21-dev-0002")
+    out_root = tmp_path / "runs"
+
+    main(
+        [
+            "--impl", "fake",
+            "--scripts-dir", str(scripts_dir),
+            "--gold-dir", str(tmp_path / "gold"),
+            "--out", str(out_root),
+            "--run-id", "cli-smoke",
+        ]
+    )
+
+    run_dir = out_root / "cli-smoke"
+    assert (run_dir / "report.md").is_file()
+    assert (run_dir / "run.json").is_file()
+    assert (run_dir / "imcs21-dev-0001.json").is_file()
+    assert (run_dir / "imcs21-dev-0001.pdf").is_file()
+    assert not (run_dir / "imcs21-dev-0002.pdf").exists()  # 仅首样本导出
+    out = capsys.readouterr().out
+    assert "跑批完成" in out and "cli-smoke" in out
+
+
+def test_cli_missing_scripts_dir_exits_with_hint(tmp_path):
+    from evals.run import main
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(
+            [
+                "--impl", "fake",
+                "--scripts-dir", str(tmp_path / "nope"),
+                "--out", str(tmp_path / "runs"),
+            ]
+        )
+    assert excinfo.value.code == 2
+
+
+def test_cli_limit_runs_subset(tmp_path):
+    from evals.run import main
+
+    scripts_dir = tmp_path / "scripts"
+    for name in ("imcs21-dev-0001", "imcs21-dev-0002", "imcs21-dev-0003"):
+        write_script(scripts_dir, name)
+    out_root = tmp_path / "runs"
+
+    main(
+        [
+            "--impl", "fake",
+            "--scripts-dir", str(scripts_dir),
+            "--out", str(out_root),
+            "--run-id", "limit-smoke",
+            "--limit", "2",
+        ]
+    )
+
+    run_dir = out_root / "limit-smoke"
+    assert sorted(p.name for p in run_dir.glob("imcs21-dev-*.json")) == [
+        "imcs21-dev-0001.json", "imcs21-dev-0002.json"
+    ]
+
+
+# ---------- 单样本：mock 传输层的 OllamaExtractor 走同一 harness ----------
+
+
+class FakeResponse:
+    def __init__(self, content):
+        self.message = type("Message", (), {"content": content})()
+
+
+class RecordingTransport:
+    def __init__(self, content):
+        self.content = content
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return FakeResponse(self.content)
+
+
+def model_payload(**overrides) -> dict:
+    payload = {key: None for key in DRAFT_FIELD_KEYS}
+    payload["chief_complaint"] = {"text": "咳嗽1周，伴低热", "anchor_segment_ids": [2, 99]}
+    payload.update(overrides)
+    return payload
+
+
+def test_run_sample_with_mock_ollama_extractor_cleans_and_counts_anchors(tmp_path):
+    """mock 传输层返回含编造锚点 99 的合法初稿：harness 记录剔除计数与耗时。"""
+    from app.ollama_extractor import OllamaExtractor
+
+    scripts_dir = tmp_path / "scripts"
+    script = write_script(scripts_dir, "imcs21-dev-0001")
+    extractor = TimingExtractor(
+        OllamaExtractor(model="qwen3.6:35b-a3b", transport=RecordingTransport(
+            json.dumps(model_payload(), ensure_ascii=False)
+        ))
+    )
+    meta = RunMeta(run_id="run-ollama", impl="ollama", model="qwen3.6:35b-a3b",
+                   base_url="http://ollama.test:11434")
+
+    with make_client(tmp_path, scripts_dir, extractor) as client:
+        product = run_sample(client, script, run_meta=meta, timing=extractor)
+
+    assert product["status"] == "draft_ready"
+    # 编造锚点 99 被剔除，仅保留真实分段 2；剔除计数进入产物（锚点信息）
+    assert product["draft"]["chief_complaint"]["anchor_segment_ids"] == [2]
+    assert product["anchor_stats"]["extractor_removed_anchor_id_count"] == 1
+    assert product["anchor_stats"]["extractor_dropped_anchor_field_count"] == 0
+    assert product["durations_ms"]["extractor_call"] >= 0
+
