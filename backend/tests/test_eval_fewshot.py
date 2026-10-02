@@ -638,6 +638,16 @@ def test_main_fewshot_assembles_arm_extractor(tmp_path, monkeypatch):
     assert captured["fewshot"].k == 2
     assert captured["impl"] == "ollama" and captured["model"] == "qwen3.6:35b-a3b"
 
+    # 裸 --fewshot(不带值)解析到默认样例库路径(回归:const 空串不得被误当路径 ".")
+    monkeypatch.setattr("evals.fewshot.DEFAULT_LIBRARY_PATH", library_path)
+    run_mod.main([
+        "--impl", "ollama", "--model", "qwen3.6:35b-a3b", "--fewshot",
+        "--scripts-dir", str(scripts_dir), "--out", str(tmp_path / "runs"),
+        "--run-id", "fewshot-default-path",
+    ])
+    assert isinstance(captured["extractor"], FewShotExtractor)
+    assert captured["fewshot"].library.example_count == 5
+
 
 # ---------- 切片 5:evals.fewshot CLI(build / retrieve) ----------
 

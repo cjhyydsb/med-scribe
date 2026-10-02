@@ -645,7 +645,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--poll-timeout", type=float, default=600.0,
                         help="单样本等待终态的超时秒数（默认 600，35B 首次调用含模型加载）")
     parser.add_argument(
-        "--fewshot", type=Path, nargs="?", const="", metavar="样例库",
+        "--fewshot", type=str, nargs="?", const="", metavar="样例库",
         help="启用 few-shot 臂（#28）：按样本检索 top-k 相似样例注入抽取 prompt；"
              "可选值=样例库 JSON 路径（缺省 evals/data/fewshot/fewshot-library.json），"
              "对照组=不加本参数的 baseline 形态；需 --impl ollama",
@@ -662,7 +662,7 @@ def main(argv: list[str] | None = None) -> None:
     extractor: Extractor
     if args.fewshot is not None:
         library_path = (
-            Path(args.fewshot) if str(args.fewshot) else fewshot_mod.DEFAULT_LIBRARY_PATH
+            Path(args.fewshot) if args.fewshot else fewshot_mod.DEFAULT_LIBRARY_PATH
         )
         try:
             library = fewshot_mod.load_example_library(library_path)
