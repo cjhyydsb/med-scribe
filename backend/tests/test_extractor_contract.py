@@ -12,6 +12,7 @@ import pytest
 
 from app.contracts import (
     DraftContractError,
+    draft_field_labels,
     draft_validation_errors,
     load_draft_schema,
     validate_draft_payload,
@@ -37,6 +38,36 @@ def test_schema_pins_eight_medical_record_fields():
     assert schema["type"] == "object"
     assert set(schema["required"]) == set(DRAFT_FIELD_KEYS)
     assert set(schema["properties"]) == set(DRAFT_FIELD_KEYS)
+
+
+def test_draft_field_labels_derive_chinese_names_from_schema():
+    """字段中文名唯一源：契约 schema 字段 description 的派生视图（ADR-0008）。"""
+    assert draft_field_labels() == {
+        "chief_complaint": "主诉",
+        "present_illness": "现病史",
+        "past_history": "既往史",
+        "allergy_history": "过敏史",
+        "physical_examination": "查体",
+        "auxiliary_examination": "辅助检查",
+        "diagnosis": "诊断",
+        "treatment_plan": "处理意见",
+    }
+    assert set(draft_field_labels()) == set(DRAFT_FIELD_KEYS)
+
+
+def test_draft_field_labels_fail_fast_when_description_missing(monkeypatch):
+    """契约字段缺 description（中文名唯一源漂移）→ 直接抛错，不静默回退手抄映射。"""
+    from app import contracts
+
+    monkeypatch.setattr(
+        contracts, "load_draft_schema", lambda: {"properties": {"chief_complaint": {}}}
+    )
+    contracts.draft_field_labels.cache_clear()
+    try:
+        with pytest.raises(DraftContractError, match="description"):
+            draft_field_labels()
+    finally:
+        contracts.draft_field_labels.cache_clear()  # 还原缓存，避免污染其他测试
 
 
 def test_schema_allows_null_for_unmentioned_field():

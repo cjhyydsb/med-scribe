@@ -159,6 +159,35 @@ def test_run_sample_records_failed_status_and_error_without_raising(tmp_path):
     assert product["fabrication_check"] == []
 
 
+def test_run_sample_resets_stale_timing_before_each_sample(tmp_path):
+    """逐样本重置 TimingExtractor.last_call_ms：本样本未及抽取（转写即失败）时，
+    不得把上一样本的抽取耗时旧值记到本样本头上。"""
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir(parents=True)
+    bad_script = scripts_dir / "imcs21-dev-0004.json"
+    bad_script.write_text(
+        json.dumps(
+            {
+                "id": "imcs21-dev-0004",
+                "source_id": "00000001",
+                "disease": "小儿咳嗽",
+                "segments": "不是列表",  # 剧本转写器将拒绝 → status=failed，抽取不被调用
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    extractor = TimingExtractor(FakeExtractor())
+    extractor.last_call_ms = 999.0  # 模拟上一样本残留的耗时旧值
+
+    with make_client(tmp_path, scripts_dir, extractor) as client:
+        product = run_sample(client, bad_script, run_meta=RUN_META, timing=extractor)
+
+    assert product["status"] == "failed"
+    assert "extractor_call" not in product["durations_ms"]
+
+
 # ---------- 首条样本：编辑 → 定稿 → 导出 PDF ----------
 
 

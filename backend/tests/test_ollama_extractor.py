@@ -218,6 +218,10 @@ def test_request_carries_prompt_schema_format_and_temperature():
     # options：抽取任务 temperature 0
     assert kwargs["options"] == {"temperature": 0}
 
+    # think 键决策（ADR-0006 附注 2026-10-02 实测修正）：请求不携带 think 键——
+    # 思考走 message.thinking 独立字段，grammar 约束保证 content 仍是合法 JSON
+    assert "think" not in kwargs
+
 
 # ---------- 切片 4：产品入口环境变量开关（默认假件，行为与现状一致） ----------
 

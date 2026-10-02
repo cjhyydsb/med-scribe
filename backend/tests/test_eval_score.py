@@ -258,6 +258,14 @@ def test_analyze_allergy_no_mention_or_false_negation():
     assert ref["allergens"] == ["青霉素"]
 
 
+def test_analyze_allergy_affirmed_even_when_allergen_not_extractable():
+    """肯定过敏但过敏原前缀全是连接词（正则提不出过敏原）→ 仍 affirmed（allergens 空），
+    不因提取失败把肯定过敏静默降为「不评」。"""
+    ref = analyze_allergy("既往有过敏史")
+    assert ref["mode"] == "affirmed"
+    assert ref["allergens"] == []
+
+
 # ---------- 切片 2：单字段三档判定与阈值 ----------
 
 
@@ -398,6 +406,44 @@ def test_allergy_denied_branch_null_correct_else_fabricated(tmp_path):
     fabricated = field_of(payload, "s7", "allergy_history")
     assert fabricated["verdict"] == "错" and fabricated["fabricated"] is True
     assert "否认" in fabricated["rule"]
+
+
+def test_allergy_affirmed_without_extractable_allergen_mentions_only_is_partial(tmp_path):
+    """gold 肯定过敏但正则没提取到过敏原：模型仅提及「过敏」→ 部分（不得判命中）；
+    模型 null → 错（遗漏）。与 docstring「仅提及过敏=部分」口径一致。"""
+    gold = {"主诉": "发热1天", "现病史": None, "既往史": "既往有过敏史",
+            "辅助检查": None, "诊断": None, "建议": None}
+    products = [
+        make_product(
+            "a1",
+            draft={
+                "chief_complaint": value("发热1天"), "present_illness": None,
+                "past_history": value("既往有过敏史"), "allergy_history": value("药物过敏"),
+                "physical_examination": None, "auxiliary_examination": None,
+                "diagnosis": None, "treatment_plan": None,
+            },
+            gold_report=gold, disease="小儿肺炎",
+        ),
+        make_product(
+            "a2",
+            draft={
+                "chief_complaint": value("发热1天"), "present_illness": None,
+                "past_history": value("既往有过敏史"), "allergy_history": None,
+                "physical_examination": None, "auxiliary_examination": None,
+                "diagnosis": None, "treatment_plan": None,
+            },
+            gold_report=gold, disease="小儿肺炎",
+        ),
+    ]
+    payload = score_run(build_run_dir(tmp_path, products))
+
+    mention_only = field_of(payload, "a1", "allergy_history")
+    assert mention_only["verdict"] == "部分"
+    assert mention_only["allergens"] == []
+    assert "未提取到过敏原" in mention_only["rule"]
+
+    omitted = field_of(payload, "a2", "allergy_history")
+    assert omitted["verdict"] == "错" and "遗漏" in omitted["rule"]
 
 
 def test_allergy_not_scored_when_past_history_has_no_allergy_signal(tmp_path):

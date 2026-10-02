@@ -28,6 +28,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from evals.output import dump_json
+
 DEFAULT_REPO_URL = "https://github.com/lemuria-wchen/imcs21"
 DEFAULT_SEED = 21
 DEFAULT_PER_DISEASE = 2
@@ -92,14 +94,8 @@ def write_products(selected: list[dict], out_dir: Path) -> None:
             "disease": item["disease"],
             "report": reports[0],  # 每条 2 份报告，取第 1 份为 gold
         }
-        _dump(scripts_dir / f"{item['sample_id']}.json", script)
-        _dump(gold_dir / f"{item['sample_id']}.json", gold)
-
-
-def _dump(path: Path, payload: dict) -> None:
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+        dump_json(scripts_dir / f"{item['sample_id']}.json", script)
+        dump_json(gold_dir / f"{item['sample_id']}.json", gold)
 
 
 def _ensure_dev_json(dev_json: Path | None, clone_dir: Path, repo_url: str) -> Path:
