@@ -40,6 +40,10 @@
                                     [{field_key, field_label, text,
                                       anchor_segments: [{segment_id, speaker, text}]}]——
                                     锚点即依据定位，人工判"有依据/无依据"，不做自动语义判定
+  fewshot                           仅 --fewshot 臂运行时存在：本样本注入的样例来源
+                                    {example_ids, diseases, scores, k, query_segment_count,
+                                    injected}（只记样例 ID 与统计量，ADR-0009：不复制
+                                    样例原文；抽取未发生时为 null）
   gold                              gold 副本的 report（六字段），缺 gold 文件时为 null
   first_sample_walk                 仅首条样本：{edited_field_key, edited_field_label,
                                     edited_text, finalized, diff, pdf_file, pdf_size_bytes}
@@ -208,10 +212,13 @@ def run_sample(
     timing: TimingExtractor | None = None,
     poll_interval_s: float = 0.05,
     poll_timeout_s: float = 600.0,
+    fewshot: object | None = None,
 ) -> dict:
     """单样本跑批：上传占位音频 → 状态机到 draft_ready → 组装结构化产物。
 
     任何环节失败都不抛异常：失败信息记入 status/error，跑批可继续。
+    fewshot 传入 FewShotTransport（--fewshot 臂）时：上传前 reset（逐样本边界），
+    终态后把 snapshot（本样本注入的样例 ID 与统计）落 product["fewshot"]。
     """
     script = json.loads(Path(script_path).read_text(encoding="utf-8"))
     sample_id = script.get("id") or Path(script_path).stem
@@ -219,6 +226,8 @@ def run_sample(
     if timing is not None:
         # 逐样本重置耗时记录：本样本未及抽取时不得沿用上一样本的旧值
         timing.last_call_ms = None
+    if fewshot is not None:
+        fewshot.reset()
     counters_before = _counter_snapshot(timing) if timing is not None else None
     product: dict = {
         "sample_id": sample_id,
@@ -240,6 +249,8 @@ def run_sample(
         "gold": _load_gold(gold_dir, sample_id),
         "first_sample_walk": None,
     }
+    if fewshot is not None:
+        product["fewshot"] = None  # 臂运行恒有该键；抽取未发生（上传失败等）保持 null
 
     upload = client.post(
         "/api/consultations",
@@ -263,6 +274,8 @@ def run_sample(
     )
     if timing is not None and timing.last_call_ms is not None:
         product["durations_ms"]["extractor_call"] = timing.last_call_ms
+    if fewshot is not None:
+        product["fewshot"] = fewshot.snapshot()  # 本样本注入的样例 ID 与统计
     if not reached:
         product["status"] = "timeout"
         product["error"] = f"等待终态超时（{poll_timeout_s}s），最后状态为 {detail['status']}"
@@ -518,11 +531,14 @@ def run_batch(
     limit: int | None = None,
     poll_interval_s: float = 0.2,
     poll_timeout_s: float = 600.0,
+    fewshot: object | None = None,
 ) -> dict:
     """对剧本目录全量跑批，产物落 <out_root>/<run_id>/，返回运行清单（即 run.json）。
 
     单样本失败不中断跑批（失败信息记入产物与清单）；首条样本成功后继续走
-    编辑 → 定稿 → 导出 PDF 链路。
+    编辑 → 定稿 → 导出 PDF 链路。fewshot 传入 FewShotTransport（--fewshot 臂）
+    时 manifest 追加 fewshot 节（样例库与检索配置，可溯源），逐样本产物记录
+    样例来源。
     """
     scripts = sorted(Path(scripts_dir).glob("*.json"))
     if not scripts:
@@ -558,6 +574,8 @@ def run_batch(
         "sample_count": len(scripts),
         "samples": [],
     }
+    if fewshot is not None:
+        manifest["fewshot"] = fewshot.describe()  # 臂配置溯源：样例库/k/条数
 
     products: list[dict] = []
     with TestClient(app) as client:
@@ -570,6 +588,7 @@ def run_batch(
                 timing=timing,
                 poll_interval_s=poll_interval_s,
                 poll_timeout_s=poll_timeout_s,
+                fewshot=fewshot,
             )
             if index == 0 and product["status"] == "draft_ready":
                 try:
@@ -625,20 +644,49 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--run-id", default=None, help="run 目录名（默认 时间戳-实现[-模型]）")
     parser.add_argument("--poll-timeout", type=float, default=600.0,
                         help="单样本等待终态的超时秒数（默认 600，35B 首次调用含模型加载）")
+    parser.add_argument(
+        "--fewshot", type=str, nargs="?", const="", metavar="样例库",
+        help="启用 few-shot 臂（#28）：按样本检索 top-k 相似样例注入抽取 prompt；"
+             "可选值=样例库 JSON 路径（缺省 evals/data/fewshot/fewshot-library.json），"
+             "对照组=不加本参数的 baseline 形态；需 --impl ollama",
+    )
+    parser.add_argument("--fewshot-k", type=int, default=3,
+                        help="few-shot 臂每样本注入的样例条数（默认 3）")
     args = parser.parse_args(argv)
+
+    from evals import fewshot as fewshot_mod  # 臂位模块延迟导入（非臂运行零成本）
+
+    if args.fewshot is not None and args.impl != "ollama":
+        parser.error("--fewshot 需要 --impl ollama（真实抽取才注入样例）")
+    fewshot_monitor = None
+    extractor: Extractor
+    if args.fewshot is not None:
+        library_path = (
+            Path(args.fewshot) if args.fewshot else fewshot_mod.DEFAULT_LIBRARY_PATH
+        )
+        try:
+            library = fewshot_mod.load_example_library(library_path)
+        except (FileNotFoundError, ValueError) as exc:
+            parser.error(str(exc))
+        extractor, fewshot_monitor = fewshot_mod.build_arm_extractor(
+            model=args.model, base_url=args.base_url, library=library, k=args.fewshot_k
+        )
+    else:
+        extractor = build_extractor(args.impl, base_url=args.base_url, model=args.model)
 
     try:
         manifest = run_batch(
             scripts_dir=args.scripts_dir,
             gold_dir=args.gold_dir if args.gold_dir.is_dir() else None,
             out_root=args.out,
-            extractor=build_extractor(args.impl, base_url=args.base_url, model=args.model),
+            extractor=extractor,
             impl=args.impl,
             model=args.model if args.impl == "ollama" else None,
             base_url=args.base_url if args.impl == "ollama" else None,
             run_id=args.run_id,
             limit=args.limit,
             poll_timeout_s=args.poll_timeout,
+            fewshot=fewshot_monitor,
         )
     except FileNotFoundError as exc:
         parser.error(str(exc))  # 打印用法与中文提示，退出码 2
