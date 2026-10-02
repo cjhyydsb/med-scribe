@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from app.config import AppConfig
 from app.db import Database
 from app.extraction import Extractor
-from app.fake_extractor import FakeExtractor
+from app.extractor_factory import build_extractor
 from app.fake_transcriber import FakeTranscriber
 from app.routes import api_router
 from app.service import ConsultationService
@@ -44,20 +44,20 @@ def _default_extractor() -> Extractor:
     """按环境变量选择抽取实现（docs/integration.md）：
 
     - EXTRACTION_IMPL：fake（默认，行为与现状一致）| ollama（真实 LLM 抽取）
-    - OLLAMA_BASE_URL：ollama 档服务地址，默认 http://127.0.0.1:11434
-    - OLLAMA_MODEL：ollama 档模型名，默认 qwen3.6:35b-a3b（ADR-0006 开发档）
+    - OLLAMA_BASE_URL：ollama 档服务地址（缺省 app.extractor_factory.DEFAULT_BASE_URL）
+    - OLLAMA_MODEL：ollama 档模型名（缺省 app.extractor_factory.DEFAULT_MODEL，ADR-0006 开发档）
+
+    fake/ollama 分派与默认值统一走 app.extractor_factory（唯一源，评测 harness 共用）。
     """
     impl = os.environ.get("EXTRACTION_IMPL", "fake").strip().lower()
-    if impl == "fake":
-        return FakeExtractor()
-    if impl == "ollama":
-        from app.ollama_extractor import OllamaExtractor
-
-        return OllamaExtractor(
-            model=os.environ.get("OLLAMA_MODEL", "qwen3.6:35b-a3b"),
-            base_url=os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+    try:
+        return build_extractor(
+            impl,
+            base_url=os.environ.get("OLLAMA_BASE_URL"),
+            model=os.environ.get("OLLAMA_MODEL"),
         )
-    raise RuntimeError(f"未知的 EXTRACTION_IMPL={impl!r}，可选值：fake / ollama")
+    except ValueError:
+        raise RuntimeError(f"未知的 EXTRACTION_IMPL={impl!r}，可选值：fake / ollama") from None
 
 
 def _default_app() -> FastAPI:

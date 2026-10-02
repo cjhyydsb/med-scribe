@@ -21,23 +21,21 @@ from typing import Any, Callable
 
 from app.contracts import load_ollama_format_schema, validate_draft_payload
 from app.extraction import DRAFT_FIELD_KEYS, Draft, DraftFieldValue, TranscriptSegmentWithId
+from app.extractor_factory import DEFAULT_BASE_URL
 
 logger = logging.getLogger(__name__)
 
 #: chat 可调用类型：ollama Client.chat(**kwargs) -> ChatResponse。
 ChatCallable = Callable[..., Any]
 
-_DEFAULT_BASE_URL = "http://127.0.0.1:11434"
-
-# think 与 format 的组合结论（真机冒烟后写死；冒烟顺序见笔记§4：
-# 先不带 think → think=False → system 尾部 /no_think 软开关）：
-# 冒烟记录（2026-10-02，Ollama 服务端 0.35.0，模型 qwen3.6:35b-a3b，RTX 4080S 32GB）：
-# 组合 A「请求不带 think 键」首个产出合法 JSON 且过契约（首跑 165.8s 含模型加载，
-# 响应含 message.thinking 字段——模型确实思考了，但 grammar 约束保证 content 仍是
-# 严格符合 schema 的 JSON，思考文本走独立字段不污染 content），按"取第一个成功组合"
-# 的既定顺序选定 A，不再加 think=False（该组合在部分版本会破坏 format，笔记§4），
-# 也不用 /no_think 软开关。锚点全部真实（removed=0），未提及字段正确输出 null。
-_THINK_MODE: str | None = None  # None=请求不带 think 键；"think_false"=think=False；"no_think"=软开关
+# think 键决策（固定行为，非运行时旋钮；冒烟顺序与记录见
+# docs/research/ollama-structured-output.md §4 与 bench-run-2026-10-02.md §四）：
+# 2026-10-02 真机冒烟（Ollama 0.35.0，qwen3.6:35b-a3b，RTX 4080S 32GB）在三种
+# 组合中选定 A「请求不带 think 键」——模型思考走响应 message.thinking 独立字段，
+# format 的 grammar 约束保证 content 仍是严格符合 schema 的 JSON，思考文本不污染
+# 抽取输出（真机两档合计 77 次抽取零 JSON 解析失败、零 schema 违规）。故抽取请求
+# 一律不携带 think 键；不启用 think=False（部分版本与 format 组合有 bug），
+# 也不用 /no_think 软开关。决策修正已附注于 ADR-0006。
 
 
 class OllamaExtractionError(ValueError):
@@ -81,8 +79,6 @@ def _build_system_prompt() -> str:
         "- 转写中的说话人标记（医生/患者/其他）仅供参考，不作为字段归属的唯一依据。\n"
         "输出必须严格遵守以下 JSON Schema：\n" + schema_text
     )
-    if _THINK_MODE == "no_think":  # Qwen3 chat template 软开关（笔记§3 方法 2）
-        prompt += "\n/no_think"
     return prompt
 
 
@@ -113,7 +109,7 @@ class OllamaExtractor:
     def __init__(
         self,
         model: str,
-        base_url: str = _DEFAULT_BASE_URL,
+        base_url: str = DEFAULT_BASE_URL,
         transport: ChatCallable | None = None,
     ) -> None:
         self._model = model
@@ -137,9 +133,8 @@ class OllamaExtractor:
             ],
             "format": load_ollama_format_schema(),
             "options": {"temperature": 0},
+            # 不携带 think 键（模块顶部 think 键决策：组合 A，实测修正附注 ADR-0006）
         }
-        if _THINK_MODE == "think_false":  # 与 format 组合在部分版本有 bug（笔记§4），冒烟后才启用
-            kwargs["think"] = False
         response = transport(**kwargs)
         data = self._parse_content(response)
         return self._build_draft(data, {seg.id for seg in segments})
