@@ -205,3 +205,77 @@ def test_response_stats_defaults_to_none_on_sparse_response():
         "eval_duration": None,
         "total_duration": None,
     }
+
+
+# ---------- 切片 4:失控判定的兜底——耗时贴近上限即 timeout ----------
+
+
+def test_run_arm_elapsed_at_cap_classifies_as_timeout(tmp_path):
+    import time
+
+    class SlowReset(Exception):
+        pass
+
+    def slow_reset_transport(**kwargs):
+        time.sleep(0.05)  # 非 Timeout 异常,但耗时 ≥ 95% 上限(0.05s)
+        raise SlowReset("连接被重置")
+
+    product = run_arm(
+        arm="control",
+        segments=sample_segments(),
+        model="qwen3:8b",
+        transport=slow_reset_transport,
+        timeout_s=0.05,
+    )
+
+    # 失控浮出形态可能是连接重置而非 ReadTimeout:以耗时贴近客户端上限兜底判 timeout
+    assert product["outcome"] == "timeout"
+
+
+# ---------- 切片 5:剧本加载与 CLI 装配 ----------
+
+
+def test_load_script_segments_assigns_sequential_ids(tmp_path):
+    from evals.think_ab import load_script_segments
+
+    script = tmp_path / "s1.json"
+    script.write_text(
+        json.dumps(
+            {"id": "s1", "segments": [{"speaker": "医生", "text": "哪里不舒服？"}]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    sample_id, segments = load_script_segments(script)
+
+    assert sample_id == "s1"
+    assert [seg.id for seg in segments] == [1]
+    assert segments[0].speaker == "医生" and segments[0].text == "哪里不舒服？"
+
+    no_id = tmp_path / "no-id.json"
+    no_id.write_text(json.dumps({"segments": []}), encoding="utf-8")
+    assert load_script_segments(no_id)[0] == "no-id"  # 缺 id 回退文件名
+
+
+def test_main_writes_artifact_and_prints_summary(tmp_path, monkeypatch, capsys):
+    import evals.think_ab as think_ab
+
+    script = tmp_path / "s1.json"
+    script.write_text(
+        json.dumps({"id": "s1", "segments": [{"speaker": "医生", "text": "哪里不舒服？"}]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    stub = {"arm": "control", "outcome": "ok", "error": None, "extract_ms": 1.0,
+            "response_stats": None, "draft_summary": {"nonempty": 1, "null": 7}}
+    monkeypatch.setattr(think_ab, "run_arm", lambda **kwargs: stub)
+
+    think_ab.main(
+        ["--arm", "control", "--model", "qwen3:8b", "--script", str(script),
+         "--out", str(tmp_path / "ab"), "--timeout", "1"]
+    )
+
+    artifact = next((tmp_path / "ab").glob("*/control.json"))
+    product = json.loads(artifact.read_text(encoding="utf-8"))
+    assert product["sample_id"] == "s1" and product["arm"] == "control"
+    assert "产物" in capsys.readouterr().out

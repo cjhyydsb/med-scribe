@@ -1,11 +1,11 @@
 """think A/B 验证载具(#19):单一 think 维度变换下重跑失控样本。
 
 背景(bench-run-2026-10-02.md §七.1、§十.2):qwen3:8b 对 imcs21-dev-0010 在
-组合 A(请求不带 think 键)下思考失控,temperature 0 确定性复现两次,重启
-ollama serve 才清除。本载具在 OllamaExtractor 的真实请求形态(同 system
-prompt / 同契约 format / 同 options)之上,仅变换单一 think 维度,逐臂执行:
+组合 A(请求不带 think 键)下思考失控,temperature 0 在同一 serve 进程内复现
+两次,重启 ollama serve 才清除。本载具在 OllamaExtractor 的真实请求形态(同
+system prompt / 同契约 format / 同 options)之上,仅变换单一 think 维度,逐臂执行:
 
-- control      组合 A 对照:请求原样(不带 think 键)——验证失控仍复现
+- control      组合 A 对照:请求原样(不带 think 键)——验证失控是否复现
 - think_false  请求加 think=False——验证失控是否消失 + format 是否仍被遵守
                (think+format 组合 bug 见 docs/research/ollama-structured-output.md §4)
 - no_think_soft system prompt 末尾追加 /no_think(Qwen3 chat template 软开关,
@@ -13,15 +13,15 @@ prompt / 同契约 format / 同 options)之上,仅变换单一 think 维度,逐�
 
 用法(backend/ 目录;先起 SSH 隧道 evals.tunnel):
 
-    .venv/bin/python -m evals.think_ab --arm control     --model qwen3:8b
-    .venv/bin/python -m evals.think_ab --arm think_false --model qwen3:8b
+    .venv/bin/python -m evals.think_ab --arm control       --model qwen3:8b
+    .venv/bin/python -m evals.think_ab --arm think_false   --model qwen3:8b
     .venv/bin/python -m evals.think_ab --arm no_think_soft --model qwen3:8b
 
 一次进程跑一个臂(单臂单产物,timeout 判定互不污染)。产物落 gitignored 的
 data/think-ab/<run_id>/<arm>.json:结局(ok/timeout/error)、耗时、响应统计
 (thinking 字数/计数字段)、draft 全文与摘要、实际发出的请求参数留档。
 **产物含数据集衍生的转写与模型输出,不入仓库/文档**(ADR-0009 数据边界;
-研究记录只引样本 ID 与统计量)。
+研究记录只引样本 ID 与统计量,见 docs/research/think-ab-2026-10-02.md)。
 
 失控臂的现场处置(臂间手工执行,载具不做):客户端超时后服务端仍在生成,
 `ollama stop <model>` 上次无效,需在服务器上 kill ollama serve 后以
@@ -31,19 +31,29 @@ data/think-ab/<run_id>/<arm>.json:结局(ok/timeout/error)、耗时、响应统�
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from app.extraction import TranscriptSegmentWithId
-from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL
-from evals.output import dump_json
+from app.extractor_factory import DEFAULT_BASE_URL
+from evals.output import dump_json, sanitize_tag
 
 #: 三条臂位:think 维度的全部候选处置(对照 / API 硬开关 / prompt 软开关)。
 ARMS = ("control", "think_false", "no_think_soft")
 
 #: 软开关文本:追加到 system prompt 末尾(Qwen3 chat template 约定)。
 NO_THINK_SUFFIX = "\n/no_think"
+
+#: 默认模型:#19 失控样本所在的 8B 档(evals.run 的 DEFAULT_MODEL 是 35B 开发档,
+#: 此处错用会静默跑错模型档,故显式钉住;OLLAMA_MODEL 环境变量可覆盖)。
+DEFAULT_ARM_MODEL = "qwen3:8b"
+
+#: 失控样本(#19 票面):8B 组合 A 下思考失控两次的输入。
+DEFAULT_SCRIPT = Path(__file__).resolve().parent / "data" / "scripts" / "imcs21-dev-0010.json"
 
 
 class ArmTransport:
@@ -141,20 +151,30 @@ def run_arm(
         "draft_payload": None,
         "draft_summary": None,
     }
+    draft = None
+    exc: Exception | None = None
     try:
         draft = extractor.extract(segments)
-    except Exception as exc:  # noqa: BLE001 —— 单臂执行器:任何结局落产物,不中断验证
-        product["extract_ms"] = round((time.perf_counter() - started) * 1000, 1)
-        product["outcome"] = "timeout" if _is_timeout(exc) else "error"
+    except Exception as caught:  # noqa: BLE001 —— 单臂执行器:任何结局落产物,不中断验证
+        exc = caught
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+    product["extract_ms"] = elapsed_ms
+    if exc is None:
+        product["outcome"] = "ok"
+    else:
+        # 失控除 ReadTimeout 外也可能以连接重置等非 Timeout 异常形态浮出:
+        # 耗时贴近客户端上限(≥95%)即按 timeout 判,不冤枉成 error
+        product["outcome"] = (
+            "timeout" if _is_timeout(exc) or elapsed_ms >= timeout_s * 1000 * 0.95 else "error"
+        )
         product["error"] = f"{type(exc).__name__}: {exc}"
-        product["request"] = {"arm": arm, "kwargs": arm_transport.last_kwargs}
+    product["request"] = {"arm": arm, "kwargs": arm_transport.last_kwargs}
+    if exc is not None:
         if arm_transport.last_response is not None:
             product["response_stats"] = response_stats(arm_transport.last_response)
         return product
 
-    product["extract_ms"] = round((time.perf_counter() - started) * 1000, 1)
-    product["outcome"] = "ok"
-    product["request"] = {"arm": arm, "kwargs": arm_transport.last_kwargs}
     product["response_stats"] = response_stats(arm_transport.last_response)
     payload = draft.to_payload()
     product["draft_payload"] = payload
@@ -167,8 +187,6 @@ def run_arm(
 
 def load_script_segments(script_path: Path) -> tuple[str, list[TranscriptSegmentWithId]]:
     """读剧本 JSON → (sample_id, 分段列表);id 按顺序 1..N(与产品分段 ID 口径一致)。"""
-    import json
-
     script = json.loads(Path(script_path).read_text(encoding="utf-8"))
     sample_id = script.get("id") or Path(script_path).stem
     segments = [
@@ -184,22 +202,16 @@ def load_script_segments(script_path: Path) -> tuple[str, list[TranscriptSegment
     return sample_id, segments
 
 
-#: 失控样本(#19 票面):8B 组合 A 下确定性思考失控两次的输入。
-DEFAULT_SCRIPT = Path(__file__).resolve().parent / "data" / "scripts" / "imcs21-dev-0010.json"
-
-
 def main(argv: list[str] | None = None) -> None:
-    import json
-    import os
-    import re
-    from datetime import datetime
-
     parser = argparse.ArgumentParser(
         prog="evals.think_ab",
         description="think A/B 验证:OllamaExtractor 真实请求形态 + 单一 think 维度变换(#19)",
     )
     parser.add_argument("--arm", required=True, choices=list(ARMS), help="臂位")
-    parser.add_argument("--model", default=os.environ.get("OLLAMA_MODEL", DEFAULT_MODEL))
+    parser.add_argument(
+        "--model", default=os.environ.get("OLLAMA_MODEL", DEFAULT_ARM_MODEL),
+        help=f"ollama 模型名(默认 {DEFAULT_ARM_MODEL},#19 失控样本所在档;OLLAMA_MODEL 可覆盖)",
+    )
     parser.add_argument(
         "--base-url", default=os.environ.get("OLLAMA_BASE_URL", DEFAULT_BASE_URL)
     )
@@ -218,8 +230,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     sample_id, segments = load_script_segments(args.script)
-    tag = re.sub(r"[^0-9A-Za-z._-]+", "-", args.model).strip("-.")
-    run_dir = args.out / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{tag}"
+    run_dir = args.out / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{sanitize_tag(args.model)}"
     run_dir.mkdir(parents=True, exist_ok=True)
 
     product = run_arm(
