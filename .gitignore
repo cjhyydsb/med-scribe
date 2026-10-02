@@ -27,3 +27,6 @@ Thumbs.db
 backend/data/
 *.db
 *.sqlite3
+
+# IMCS-21 评测采样产物（剧本/gold 副本/数据集克隆，仓库无 LICENSE 不再分发，按需生成）
+backend/evals/data/
