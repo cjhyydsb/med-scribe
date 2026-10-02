@@ -10,7 +10,13 @@ from __future__ import annotations
 
 import pytest
 
-from app.contracts import DraftContractError, load_draft_schema, validate_draft_payload
+from app.contracts import (
+    DraftContractError,
+    draft_field_labels,
+    draft_validation_errors,
+    load_draft_schema,
+    validate_draft_payload,
+)
 from app.extraction import DRAFT_FIELD_KEYS, Draft, TranscriptSegmentWithId
 from app.fake_extractor import FakeExtractor
 
@@ -32,6 +38,36 @@ def test_schema_pins_eight_medical_record_fields():
     assert schema["type"] == "object"
     assert set(schema["required"]) == set(DRAFT_FIELD_KEYS)
     assert set(schema["properties"]) == set(DRAFT_FIELD_KEYS)
+
+
+def test_draft_field_labels_derive_chinese_names_from_schema():
+    """字段中文名唯一源：契约 schema 字段 description 的派生视图（ADR-0008）。"""
+    assert draft_field_labels() == {
+        "chief_complaint": "主诉",
+        "present_illness": "现病史",
+        "past_history": "既往史",
+        "allergy_history": "过敏史",
+        "physical_examination": "查体",
+        "auxiliary_examination": "辅助检查",
+        "diagnosis": "诊断",
+        "treatment_plan": "处理意见",
+    }
+    assert set(draft_field_labels()) == set(DRAFT_FIELD_KEYS)
+
+
+def test_draft_field_labels_fail_fast_when_description_missing(monkeypatch):
+    """契约字段缺 description（中文名唯一源漂移）→ 直接抛错，不静默回退手抄映射。"""
+    from app import contracts
+
+    monkeypatch.setattr(
+        contracts, "load_draft_schema", lambda: {"properties": {"chief_complaint": {}}}
+    )
+    contracts.draft_field_labels.cache_clear()
+    try:
+        with pytest.raises(DraftContractError, match="description"):
+            draft_field_labels()
+    finally:
+        contracts.draft_field_labels.cache_clear()  # 还原缓存，避免污染其他测试
 
 
 def test_schema_allows_null_for_unmentioned_field():
@@ -93,3 +129,34 @@ def test_fake_extractor_all_fields_empty_for_unrelated_transcript():
 
     validate_draft_payload(draft.to_payload())
     assert all(draft.fields[key] is None for key in DRAFT_FIELD_KEYS)
+
+
+# ---------- 评测 harness 用的错误明细函数 ----------
+
+
+def test_draft_validation_errors_empty_for_valid_payload():
+    payload = {key: None for key in DRAFT_FIELD_KEYS}
+    payload["chief_complaint"] = {"text": "咳嗽1周", "anchor_segment_ids": [2]}
+
+    assert draft_validation_errors(payload) == []
+
+
+def test_draft_validation_errors_lists_every_violation_with_field_path():
+    # 缺 diagnosis、主诉字段值非法（oneOf 分支不合法，text/锚点两处问题合并为一条）
+    payload = {key: None for key in DRAFT_FIELD_KEYS if key != "diagnosis"}
+    payload["chief_complaint"] = {"text": "", "anchor_segment_ids": []}
+
+    errors = draft_validation_errors(payload)
+
+    assert len(errors) == 2
+    assert "diagnosis" in errors[0]
+    assert "chief_complaint" in errors[1]
+
+
+def test_draft_validation_errors_feeds_validate_draft_payload():
+    # validate_draft_payload 与明细函数同源：非空即抛错，消息取前五条拼接
+    payload = {key: None for key in DRAFT_FIELD_KEYS if key != "diagnosis"}
+
+    with pytest.raises(DraftContractError, match="diagnosis"):
+        validate_draft_payload(payload)
+    assert len(draft_validation_errors(payload)) == 1
