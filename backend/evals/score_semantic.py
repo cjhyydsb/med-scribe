@@ -34,9 +34,13 @@
   gold 期望空时模型 null=命中，gold 非空时模型 null=错（遗漏），单独计数报告。
 
 幂等：score_run_semantic 对同一 run 目录重复运行产物逐字节一致——判定层响应缓存在
-run 目录 judge-v2-cache.json（按 prompt 版本分区；条目键 = prompt 版本 + 模型 + 样本
-条目 + 转写内容哈希），第二次运行零模型调用；--refresh-judge 显式重调。旧版本
-（judge-v1）缓存条目保留不删、按版本隔离不复用。
+run 目录（文件名由 JUDGE_PROMPT_VERSION 派生，当前 judge-v2-cache.json；按 prompt
+版本分区；条目键 = prompt 版本 + 模型 + 样本条目 + 转写内容哈希），第二次运行零模型
+调用；--refresh-judge 显式重调。旧版本（judge-v1）缓存条目保留不删、按版本隔离不复用。
+
+传输与解析底座：默认传输 / fields 信封解析 / 缓存键 / 崩溃谷填充 / 重试骨架与核验层
+（evals.verify_gate）共享 evals._judge_client（键值与错误消息口吻逐字节不变，有
+回归测试锚定）；本模块保留判定层特有的 rubric / 矛盾处置链与汇总口径。
 
 优雅降级与矛盾处置（judge-v2）：judge=None（或 CLI --no-judge）为显式跳过判定层
 （judge_status.available=false，reason=explicitly-skipped）。单样本判定失败（重试
@@ -57,15 +61,24 @@ prompt 中引用的字段文本与转写内容是运行时数据。测试全用 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from app.contracts import draft_field_labels
 from app.extraction import DRAFT_FIELD_KEYS
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL
+from evals import _judge_client
+from evals._judge_client import (
+    ChatCallable,
+    cache_key,
+    call_with_retry,
+    default_transport,
+    field_text,
+    pad_prompt,
+    parse_fields_response,
+)
 from evals.output import dump_json, md_cell
 from evals.score import (
     EMPTY_GOLD_TEXTS,
@@ -108,21 +121,22 @@ JUDGE_TIMEOUT_S = 600.0
 #: 调用附修正指令；重判后仍可归并矛盾则确定性归并、再失败由上层只降级该样本。
 JUDGE_ATTEMPTS = 2
 
-#: 判定响应缓存文件名（落 run 目录，gitignored；幂等的实现载体）。
-JUDGE_CACHE_FILENAME = "judge-v2-cache.json"
+#: 判定响应缓存文件名（落 run 目录，gitignored；幂等的实现载体）。由 prompt 版本
+#: 常量派生——版本只此一处：递增版本即换新缓存文件（旧版本文件原样保留 = 版本
+#: 隔离），不再把版本写死进文件名第二处。文件内容仍兼容多版本分区与更早的单
+#: 版本格式（_load_cache_versions）；当前版本下文件名与既有 run 目录的
+#: judge-v2-cache.json 相同，旧缓存不失效（有回归测试锚定）。
+JUDGE_CACHE_FILENAME = f"{JUDGE_PROMPT_VERSION}-cache.json"
 
 # ---- 服务端 bug 规避（2026-10-03 实测，Ollama 0.35.0 + qwen3.6:35b-a3b 经隧道） ----
-#: prompt 总长（system+user，字符）落入约 2600–4200（~1700–2900 token）区间时，
-#: 服务端确定性触发 CUDA illegal memory access（500）；更长 prompt 走多批处理反而
-#: 稳定（实测 ≥4200 字符 benign、~5900 字符真实载荷、~9900 字符填充载荷全过，
-#: 短/中载荷全崩；think 键与 format 有无均不影响）。规避：user prompt 不足下限时
-#: 用无操作指令行确定性填充（判定语义即 rubric 复述，零数据集原文）。服务端修复
-#: 后移除：删本常量、_JUDGE_PAD_LINE 与 _judge_user_prompt 尾部的填充段即可。
-JUDGE_PROMPT_CHAR_FLOOR = 6000
-_JUDGE_PAD_LINE = "请严格依据转写内容判定，同义改写不改变一致性，未提及的内容判为无转写依据。\n"
-
-#: chat 可调用类型（与 app.ollama_extractor 同型）。
-ChatCallable = Callable[..., Any]
+#: prompt 崩溃谷下限与无操作填充行——常量与填充逻辑的唯一源在
+#: evals._judge_client（PROMPT_CHAR_FLOOR / PAD_LINE / pad_prompt，与核验层
+#: verify_gate 共享，背景实测见该模块注释）。此处别名沿用既有文档与测试锚点
+#: （docs/research/* 报告与 backend/tests 均引 evals.score_semantic.JUDGE_
+#: PROMPT_CHAR_FLOOR 本名）。服务端修复后移除：删两别名与 _judge_user_prompt
+#: 尾部的 pad_prompt 调用（连同 _judge_client 的常量与函数）即可。
+JUDGE_PROMPT_CHAR_FLOOR = _judge_client.PROMPT_CHAR_FLOOR
+_JUDGE_PAD_LINE = _judge_client.PAD_LINE
 
 _VERDICT_ORDER = (VERDICT_HIT, VERDICT_PARTIAL, VERDICT_MISS, VERDICT_SKIP)
 
@@ -273,20 +287,10 @@ def _judge_user_prompt(
     text = "\n".join(lines)
     if correction:
         text += "\n\n" + correction
-    deficit = JUDGE_PROMPT_CHAR_FLOOR - system_len - len(text)
-    if deficit > 0:  # 服务端崩溃谷规避：见 JUDGE_PROMPT_CHAR_FLOOR 注释
-        text += "\n" + _JUDGE_PAD_LINE * (deficit // len(_JUDGE_PAD_LINE) + 1)
-    return text
+    return pad_prompt(text, system_len)  # 崩溃谷填充（见 _judge_client.PROMPT_CHAR_FLOOR）
 
 
-# ---- 判定层：可注入传输（OllamaExtractor 同款模式） ----
-
-
-def _default_judge_transport(base_url: str, timeout_s: float) -> ChatCallable:
-    """默认传输：ollama 库 Client.chat（延迟导入，mock 测试无需安装）。"""
-    from ollama import Client
-
-    return Client(host=base_url, timeout=timeout_s).chat
+# ---- 判定层：可注入传输（OllamaExtractor 同款模式；传输底座在 evals._judge_client） ----
 
 
 def build_default_judge(model: str, base_url: str, timeout_s: float) -> "SemanticJudge":
@@ -418,7 +422,7 @@ class SemanticJudge:
         if not items:
             return {}
         if self.transport is None:
-            self.transport = _default_judge_transport(
+            self.transport = default_transport(
                 self.base_url, self._timeout_s or JUDGE_TIMEOUT_S
             )
         system_prompt = _judge_system_prompt()
@@ -443,28 +447,14 @@ class SemanticJudge:
 
     @staticmethod
     def _parse_response(response: Any, expected_keys: list[str]) -> dict[str, dict]:
-        content = getattr(getattr(response, "message", None), "content", None)
-        if not isinstance(content, str) or not content.strip():
-            raise JudgeResponseError(f"判定层未返回文本内容：{content!r}")
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError as exc:
-            logger.warning("判定层输出不是合法 JSON：%r", content[:200])
-            raise JudgeResponseError(f"判定层输出不是合法 JSON：{exc}") from exc
-        fields = data.get("fields") if isinstance(data, dict) else None
-        if not isinstance(fields, list):
-            raise JudgeResponseError("判定层输出缺少 fields 数组")
-        result: dict[str, dict] = {}
-        for item in fields:
-            key = item.get("field_key") if isinstance(item, dict) else None
-            if key not in expected_keys:
-                continue  # 请求外的未知条目：忽略（权威范围由本层代码决定）
-            if key in result:
-                raise JudgeResponseError(f"字段 {key} 的判定条目重复")
-            result[key] = _validate_judge_item(item, key)
-        missing = [key for key in expected_keys if key not in result]
-        if missing:
-            raise JudgeResponseError(f"判定层缺条目：{('、'.join(missing))}")
+        # 信封解析（消息口吻「判定层/判定条目」）走共享底座；依据/严重度自洽
+        # （互斥规则）是判定层特有校验，留在本模块——矛盾要携带已解析条目走
+        # 重判/归并链。
+        result = parse_fields_response(
+            response, expected_keys,
+            layer="判定层", entry_label="判定条目",
+            error=JudgeResponseError, validate_item=_validate_judge_item,
+        )
         errors = _grounded_severity_errors(result)
         if errors:
             raise JudgeContradictionError(errors, result)
@@ -472,14 +462,8 @@ class SemanticJudge:
 
 
 # ---- 判定条目派生：哪些字段进判定调用、哪些档位采用判定层结果 ----
-
-
-def _field_text(model_value: object) -> str | None:
-    """初稿字段值 → 非空文本（None/空白视为空，同 v1 的 _model_texts 语义）。"""
-    text = model_value.get("text") if isinstance(model_value, dict) else None
-    if not isinstance(text, str) or normalize_text(text) == "":
-        return None
-    return text
+# （初稿字段值 → 非空文本的 field_text 已升为共享底座公共 API：evals._judge_client，
+#  与核验层 verify_gate 共用，原 _field_text 私有名删尽。）
 
 
 def build_judge_items(product: dict) -> tuple[list[dict], set[str]]:
@@ -495,7 +479,7 @@ def build_judge_items(product: dict) -> tuple[list[dict], set[str]]:
     for gold_key, field_key in GOLD_KEY_TO_FIELD.items():
         gold_text = report.get(gold_key)
         gold_empty = gold_text is None or normalize_text(gold_text) in EMPTY_GOLD_TEXTS
-        model_text = _field_text(draft.get(field_key))
+        model_text = field_text(draft.get(field_key))
         if model_text is None:
             continue
         items.append({
@@ -506,12 +490,12 @@ def build_judge_items(product: dict) -> tuple[list[dict], set[str]]:
         if not gold_empty:
             authoritative.add(field_key)
 
-    pe_text = _field_text(draft.get("physical_examination"))
+    pe_text = field_text(draft.get("physical_examination"))
     if pe_text is not None:  # IMCS-21 无查体 gold → 期望空（v1 查体规则）
         items.append({"field_key": "physical_examination", "gold_text": None,
                       "model_text": pe_text})
 
-    allergy_text = _field_text(draft.get("allergy_history"))
+    allergy_text = field_text(draft.get("allergy_history"))
     past = report.get("既往史")
     if allergy_text is not None and past is not None \
             and normalize_text(past) not in EMPTY_GOLD_TEXTS:
@@ -528,20 +512,6 @@ def build_judge_items(product: dict) -> tuple[list[dict], set[str]]:
             })
         # mode 为 None（既往史无过敏表述）→ v1 判不评：不进判定调用
     return items, authoritative
-
-
-def _cache_key(model: str, sample_id: str, items: list[dict], segments: list[dict]) -> str:
-    payload = {
-        "prompt_version": JUDGE_PROMPT_VERSION,
-        "model": model,
-        "sample_id": sample_id,
-        "items": items,
-        "segments": [
-            {k: seg.get(k) for k in ("id", "speaker", "text")} for seg in segments
-        ],
-    }
-    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _load_cache_versions(path: Path) -> dict[str, dict]:
@@ -575,30 +545,36 @@ def _call_with_retry(
     （grounded=false 且 severity=none）重判后仍失败 → 抛最后异常（上层只降级该
     样本，见 score_run_semantic 的样本级隔离）；可归并矛盾重判后仍矛盾 →
     _merge_grounded_contradictions 确定性归并（grounded=false、保留 severity）。
+    尝试循环走共享底座 call_with_retry：矛盾修正指令经闭包可变状态传给下一次
+    调用，重试语义与抽离前一致（先红后绿的既有测试覆盖）。
     """
     correction: str | None = None
-    last_exc: BaseException | None = None
-    for _ in range(JUDGE_ATTEMPTS):
-        try:
-            return judge.judge_sample(items, segments, correction=correction), False
-        except JudgeContradictionError as exc:
-            last_exc = exc
+
+    def call() -> dict[str, dict]:
+        return judge.judge_sample(items, segments, correction=correction)
+
+    def on_error(exc: Exception) -> None:
+        nonlocal correction
+        if isinstance(exc, JudgeContradictionError):
             correction = _contradiction_correction(
                 [message for message, _ in exc.errors]
             )
             logger.warning("判定层依据/严重度自相矛盾（将附修正指令重判）：%s", exc)
-        except Exception as exc:  # 传输/解析/结构失败一律重试一次（无修正指令）
-            last_exc = exc
+        else:
             logger.warning("判定调用失败（将重试）：%s", exc)
-    assert last_exc is not None
-    if isinstance(last_exc, JudgeContradictionError) \
-            and all(mergeable for _, mergeable in last_exc.errors):
-        logger.warning(
-            "重判后仍矛盾，按安全方向确定性归并（grounded=false，保留 severity）：%s",
-            last_exc,
-        )
-        return _merge_grounded_contradictions(last_exc.result), True
-    raise last_exc
+
+    try:
+        return call_with_retry(call, attempts=JUDGE_ATTEMPTS, on_error=on_error), False
+    except JudgeContradictionError as exc:
+        # 全部尝试用尽仍矛盾：可归并（全部 grounded=true 且 severity≠none）→ 安全
+        # 方向确定性归并；不可归并（无安全方向）→ 抛出，上层只降级该样本。
+        if all(mergeable for _, mergeable in exc.errors):
+            logger.warning(
+                "重判后仍矛盾，按安全方向确定性归并（grounded=false，保留 severity）：%s",
+                exc,
+            )
+            return _merge_grounded_contradictions(exc.result), True
+        raise
 
 
 # ---- v2 主流程 ----
@@ -647,7 +623,7 @@ def score_run_semantic(
             if not items:
                 continue
             sample_id = v1_sample["sample_id"]
-            key = _cache_key(judge.model, sample_id, items,
+            key = cache_key(JUDGE_PROMPT_VERSION, judge.model, sample_id, items,
                              _product.get("segments") or [])
             hit = cached_entries.get(sample_id)
             if isinstance(hit, dict) and hit.get("key") == key:

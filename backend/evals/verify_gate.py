@@ -47,26 +47,34 @@ prompt 引用的转写与字段文本是运行时数据。测试全用 mock 传�
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from app.extraction import DRAFT_FIELD_KEYS
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL
+from evals import _judge_client
+from evals._judge_client import (
+    ChatCallable,
+    cache_key,
+    call_with_retry,
+    default_transport,
+    field_text,
+    pad_prompt,
+    parse_fields_response,
+)
 from evals.output import dump_json, md_cell
 from evals.run import FIELD_LABELS, build_fabrication_check, check_contract
-# 崩溃谷规避复用 #27 的常量与工具（不重造）：Ollama 0.35.0 + qwen3.6:35b-a3b 对总长
-# 2600–4200 字符的 prompt 确定性 CUDA 崩溃，不足下限时用无操作指令行确定性填充，
-# 见 score_semantic.JUDGE_PROMPT_CHAR_FLOOR 注释；服务端修复后两处一并移除。
-from evals.score_semantic import (
-    JUDGE_PROMPT_CHAR_FLOOR as PROMPT_CHAR_FLOOR,
-    _JUDGE_PAD_LINE as _PAD_LINE,
-    _field_text,
-)
+# 崩溃谷规避复用共享底座的常量与填充（不重造）：Ollama 0.35.0 + qwen3.6:35b-a3b
+# 对总长 2600–4200 字符的 prompt 确定性 CUDA 崩溃，不足下限时用无操作指令行确定性
+# 填充，见 evals._judge_client.PROMPT_CHAR_FLOOR 注释（唯一源，与判定层
+# score_semantic 共享；其别名 JUDGE_PROMPT_CHAR_FLOOR/_JUDGE_PAD_LINE 为既有文档
+# 锚点）；服务端修复后两处一并移除。
+PROMPT_CHAR_FLOOR = _judge_client.PROMPT_CHAR_FLOOR
+_PAD_LINE = _judge_client.PAD_LINE
 
 logger = logging.getLogger(__name__)
 
@@ -93,9 +101,6 @@ VERDICT_PASS = "通过"
 VERDICT_FAIL = "不通过"
 ACTION_KEPT = "kept"
 ACTION_NULLED = "nulled"
-
-#: chat 可调用类型（与 app.ollama_extractor 同型）。
-ChatCallable = Callable[..., Any]
 
 
 class VerifierUnavailableError(RuntimeError):
@@ -183,14 +188,6 @@ def _verifier_system_prompt() -> str:
     )
 
 
-def _pad_user_prompt(text: str, system_len: int) -> str:
-    """服务端崩溃谷规避（复用 score_semantic 常量与填充行）：不足下限确定性填充。"""
-    deficit = PROMPT_CHAR_FLOOR - system_len - len(text)
-    if deficit > 0:
-        text += "\n" + _PAD_LINE * (deficit // len(_PAD_LINE) + 1)
-    return text
-
-
 def _verifier_user_prompt(items: list[dict], segments: list[dict], system_len: int = 0) -> str:
     lines = ["【问诊转写】"]
     for seg in segments:
@@ -204,18 +201,10 @@ def _verifier_user_prompt(items: list[dict], segments: list[dict], system_len: i
         lines.append(f"{idx}. {FIELD_LABELS[item['field_key']]}")
         lines.append(f"   初稿：{item['model_text']}")
         lines.append(f"   提取锚点：{anchors}")
-    text = "\n".join(lines)
-    return _pad_user_prompt(text, system_len)
+    return pad_prompt("\n".join(lines), system_len)  # 崩溃谷填充（共享底座）
 
 
-# ---- 核验层：可注入传输（SemanticJudge 同款模式） ----
-
-
-def _default_verifier_transport(base_url: str, timeout_s: float) -> ChatCallable:
-    """默认传输：ollama 库 Client.chat（延迟导入，mock 测试无需安装）。"""
-    from ollama import Client
-
-    return Client(host=base_url, timeout=timeout_s).chat
+# ---- 核验层：可注入传输（SemanticJudge 同款模式；传输底座在 evals._judge_client） ----
 
 
 def build_default_verifier(model: str, base_url: str, timeout_s: float) -> "FieldVerifier":
@@ -261,7 +250,7 @@ class FieldVerifier:
         if not items:
             return {}
         if self.transport is None:
-            self.transport = _default_verifier_transport(
+            self.transport = default_transport(
                 self.base_url, self._timeout_s or VERIFIER_TIMEOUT_S
             )
         system_prompt = _verifier_system_prompt()
@@ -284,41 +273,25 @@ class FieldVerifier:
 
     @staticmethod
     def _parse_response(response: Any, expected_keys: list[str]) -> dict[str, dict]:
-        content = getattr(getattr(response, "message", None), "content", None)
-        if not isinstance(content, str) or not content.strip():
-            raise VerifierUnavailableError(f"核验层未返回文本内容：{content!r}")
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError as exc:
-            logger.warning("核验层输出不是合法 JSON：%r", content[:200])
-            raise VerifierUnavailableError(f"核验层输出不是合法 JSON：{exc}") from exc
-        fields = data.get("fields") if isinstance(data, dict) else None
-        if not isinstance(fields, list):
-            raise VerifierUnavailableError("核验层输出缺少 fields 数组")
-        result: dict[str, dict] = {}
-        for item in fields:
-            key = item.get("field_key") if isinstance(item, dict) else None
-            if key not in expected_keys:
-                continue  # 请求外的未知条目：忽略
-            if key in result:
-                raise VerifierUnavailableError(f"字段 {key} 的核验条目重复")
-            result[key] = _validate_verifier_item(item, key)
-        missing = [key for key in expected_keys if key not in result]
-        if missing:
-            raise VerifierUnavailableError(f"核验层缺条目：{('、'.join(missing))}")
-        return result
+        # 信封解析（消息口吻「核验层/核验条目」）走共享底座；逐条防御式校验
+        # （双维布尔/理由非空）是核验层特有，留在本模块。
+        return parse_fields_response(
+            response, expected_keys,
+            layer="核验层", entry_label="核验条目",
+            error=VerifierUnavailableError, validate_item=_validate_verifier_item,
+        )
 
 
 # ---- 核验条目派生与缓存 ----
 
 
 def build_verifier_items(product: dict) -> list[dict]:
-    """逐样本产物 → 核验条目列表（全部「模型非空」字段，判定器对 gold 不可见）。"""
+    """逐样本产物 → 核验条目列表（全部「模型非空」字段，核验器对 gold 不可见）。"""
     draft = product.get("draft") or {}
     items: list[dict] = []
     for field_key in DRAFT_FIELD_KEYS:
         raw = draft.get(field_key)
-        text = _field_text(raw)
+        text = field_text(raw)
         if text is None:
             continue
         items.append({
@@ -329,32 +302,18 @@ def build_verifier_items(product: dict) -> list[dict]:
     return items
 
 
-def _cache_key(model: str, sample_id: str, items: list[dict], segments: list[dict]) -> str:
-    payload = {
-        "prompt_version": VERIFIER_PROMPT_VERSION,
-        "model": model,
-        "sample_id": sample_id,
-        "items": items,
-        "segments": [
-            {k: seg.get(k) for k in ("id", "speaker", "text")} for seg in segments
-        ],
-    }
-    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+# 样本级缓存键与重试骨架走共享底座 evals._judge_client（键值/语义与抽离前逐字节
+# 一致：cache_key 以 VERIFIER_PROMPT_VERSION 参与；失败重试一次再失败由上层中止）。
 
 
 def _verify_with_retry(
     verifier: FieldVerifier, items: list[dict], segments: list[dict]
 ) -> dict[str, dict]:
-    last_exc: BaseException | None = None
-    for _ in range(VERIFIER_ATTEMPTS):
-        try:
-            return verifier.verify_sample(items, segments)
-        except Exception as exc:  # 传输/解析/校验失败一律重试一次，再失败由上层中止
-            last_exc = exc
-            logger.warning("核验调用失败（将重试）：%s", exc)
-    assert last_exc is not None
-    raise last_exc
+    return call_with_retry(
+        lambda: verifier.verify_sample(items, segments),
+        attempts=VERIFIER_ATTEMPTS,
+        on_error=lambda exc: logger.warning("核验调用失败（将重试）：%s", exc),
+    )
 
 
 # ---- 门控主流程：读源 run → 判定 → 写门控新 run 目录 ----
@@ -378,7 +337,7 @@ def _apply_gate(product: dict, judgments: dict[str, dict], gate_meta: dict) -> t
     field_rows: list[dict] = []
     for field_key in DRAFT_FIELD_KEYS:
         raw = draft.get(field_key)
-        if _field_text(raw) is None:
+        if field_text(raw) is None:
             gated_draft[field_key] = raw  # null/形态异常原样（不在核验范围）
             continue
         item = judgments.get(field_key)
@@ -391,7 +350,7 @@ def _apply_gate(product: dict, judgments: dict[str, dict], gate_meta: dict) -> t
         field_rows.append({
             "field_key": field_key,
             "field_label": FIELD_LABELS[field_key],
-            "model_text": _field_text(raw) or "",
+            "model_text": field_text(raw) or "",
             "anchor_segment_ids": list(raw.get("anchor_segment_ids") or []),
             "anchor_supported": supported,
             "correct_field": correct,
@@ -466,7 +425,8 @@ def gate_run(
         if not items:
             continue
         sample_id = product["sample_id"]
-        key = _cache_key(verifier.model, sample_id, items, product.get("segments") or [])
+        key = cache_key(VERIFIER_PROMPT_VERSION, verifier.model, sample_id, items,
+                        product.get("segments") or [])
         hit = cached_entries.get(sample_id)
         if isinstance(hit, dict) and hit.get("key") == key:
             judged[sample_id] = hit["response"]
