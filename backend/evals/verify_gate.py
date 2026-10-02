@@ -283,7 +283,13 @@ class FieldVerifier:
             ],
             "format": verifier_format_schema(),
             "options": {"temperature": 0},
-            "think": False,  # 关思考提速；#19 已验证本栈 think=False 与 format 组合安全
+            # think=False 关思考提速。**与 ADR-0006 附注相左，按核验场景证据维持**
+            # （对照与证据同 score_semantic 判定层的 ADR 冲突注）：附注告诫的是
+            # 抽取场景的 think=False+format 组合风险；核验场景证据面不同——#19
+            # （qwen3:8b）2/2 安全 + 本门控 verify-v1/verify-v2 两臂 35B 核验
+            # （各 20 样本批）零 format 破坏。Ollama 升级后若核验输出解析失败率
+            # 抬头，按该注重开组合决策。
+            "think": False,
         }
         self.call_count += 1
         response = self.transport(**kwargs)

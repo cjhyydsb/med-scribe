@@ -25,7 +25,8 @@
   采用判定层档位（命中/部分/错）为权威语义档，实体集与匹配对证据也只从这些条目汇总；
   其余条目（gold 空而模型非空、查体、过敏史拆分）只追加「转写依据 + 编造严重度」评定，
   档位一律沿用 v1。JSON Schema 约束输出（结构化输出），think=False 关思考提速
-  （#19 已验证本栈 think=False 与 format 组合安全）。
+  （#19 已验证本栈 think=False 与 format 组合安全；与 ADR-0006 附注的相左及证据
+  见 SemanticJudge.judge_sample 的 ADR 冲突注）。
 - 幻觉率（per-entry，npj Dig Med 2025 Tortus 口径锚定）：编造条目 ÷ 模型非空字段条目
   总数。编造 = v1 确定判 fabricated（gold 期望空而非空）+ 判定层判「内容无转写依据」
   的双非空条目；每条标注严重度（major=可能改变诊断或处理，其余 minor），major 单独报告。
@@ -439,7 +440,14 @@ class SemanticJudge:
             ],
             "format": judge_format_schema(),
             "options": {"temperature": 0},
-            "think": False,  # 关思考提速；#19 已验证本栈 think=False 与 format 组合安全
+            # think=False 关思考提速。**与 ADR-0006 附注相左，按判定场景证据维持**
+            # （docs/agents/domain.md「Flag ADR conflicts」格式）：附注（2026-10-02
+            # 真机修正）告诫的是**抽取场景**——think=False 与 format 组合在部分
+            # Ollama 版本会破坏 format，故抽取请求不带 think 键；判定场景证据面
+            # 不同：#19（qwen3:8b）2/2 安全 + 本批 35B 判定调用 60+ 次（judge-v1
+            # 三 run 与 judge-v2 重评）零 format 破坏、结构化输出全部合法解析。
+            # 若 Ollama 升级后判定输出 JSON 解析失败率抬头，按本注重开该组合决策。
+            "think": False,
         }
         self.call_count += 1
         response = self.transport(**kwargs)
