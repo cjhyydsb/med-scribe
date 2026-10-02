@@ -6,27 +6,33 @@
         # 门控产物写 <源目录名>-gated 新 run 目录（默认输出）
     .venv/bin/python -m evals.verify_gate evals/data/runs/baseline-v3-20 \\
         --out evals/data/runs/baseline-v3-20-gated-8b --model qwen3:8b   # 8B 复测
-    .venv/bin/python -m evals.verify_gate <run_dir> --refresh            # 忽略缓存重判
+    .venv/bin/python -m evals.verify_gate <run_dir> --refresh            # 忽略缓存重新核验
 
 形态（spec #26 Implementation Decisions 定稿）：对 run 目录的后处理 pass——不动产品
 状态机、不改 draft_ready 判定，门控产物写**新 run 目录**（复制 + 变换），源 run 目录
 逐字节不动（A/B 对照组红线）。这样 A/B 可直接作用于既有 baseline 产物，且与 #28 的
 跑批载具改造零冲突（不挂接跑批管线，不改 think_ab / few-shot / run.py 臂装配）。
 
-核验器协议：判定器模型与抽取模型解耦（独立可配置，默认 qwen3.6:35b-a3b 验证上限，
---model qwen3:8b 复测部署可行性）。逐非空字段判两项：
+核验器协议：核验器模型与抽取模型解耦（独立可配置，默认 qwen3.6:35b-a3b 验证上限，
+--model qwen3:8b 复测部署可行性）。逐非空字段核验两项：
 
 - 锚点支撑：字段全部内容是否都能在问诊转写中找到依据（允许同义/归纳改写）；
-- 字段归属口径：字段内容是否归属该字段（口径与抽取引擎 system prompt 同源）。
+- 字段归属口径：字段内容是否归属该字段（口径为抽取引擎 system prompt 的对齐
+  修正版——三处刻意分歧见 _FIELD_SCOPE_DOC 注释，非逐字同源）。
 
 两项均通过才保留；任一不通过 → 字段降 null（「对话未提及」的产物表示即 null）并
-计数（逐字段判定 + 理由落 run 产物），draft_ready 不受阻塞。单次调用覆盖一样本全部
-非空字段（JSON Schema 约束输出、think=false、temperature 0，#19 已验证本栈安全）。
+计数（逐字段核验结论 + 理由落 run 产物），draft_ready 不受阻塞。单次调用覆盖一样本
+全部非空字段（JSON Schema 约束输出、think=false、temperature 0，#19 已验证本栈安全）。
 
-失败处置：判定传输失败/响应不合法（重试一次后）→ 中止并抛 VerifierUnavailableError，
+术语约定（本模块统一）：**核验器**（FieldVerifier，模型 + 可注入传输）/**核验层**/
+**核验**（动作）/「判定」仅指逐字段核验结论（通过/不通过）。历史 JSON 键
+judge_model / judge_status 的语义 = 核验器模型 / 核验器状态——键名保持稳定以维持
+既有门控 run 产物可比性，不改键只在文档注明。
+
+失败处置：核验传输失败/响应不合法（重试一次后）→ 中止并抛 VerifierUnavailableError，
 **不写门控产物目录**——比静默产出「未门控却自称门控」的目录安全；缓存不写（可重试）。
 
-幂等：判定响应缓存于输出目录 verifier-gate-cache.json（键 = prompt 版本 + 模型 +
+幂等：核验响应缓存于输出目录 verifier-gate-cache.json（键 = prompt 版本 + 模型 +
 样本条目 + 转写哈希），重复运行零模型调用、产物逐字节一致；对既有门控输出（同源
 run 的 verify-gate.json 标记）可重做，异己目录拒绝覆盖。
 
@@ -35,10 +41,11 @@ run 的 verify-gate.json 标记）可重做，异己目录拒绝覆盖。
   run.json               清单：run_id 换为门控目录名 + verify_gate 元数据块
   <sample_id>.json       门控后的逐样本产物（draft 变换 + contract/fabrication_check/
                          anchor_stats 按门控后初稿重算 + verify_gate 判定块）
-  verify-gate.json       门控汇总：规则常量 / 判定器状态 / 计数 / 逐字段判定与理由
+  verify-gate.json       门控汇总：规则常量 / 核验器状态（JSON 键 judge_status，语义
+                         见上「术语约定」）/ 计数 / 逐字段判定与理由
   verify-gate.md         人工过目：判定明细表与源 run fabrication_check（编造核对
                          清单）同一组非空字段行对照 + 降 null 清单（误杀审计）
-  verifier-gate-cache.json  判定缓存（幂等载体）
+  verifier-gate-cache.json  核验缓存（幂等载体）
 
 数据边界（ADR-0009）：核验 prompt 常量部分（rubric/字段口径/schema）零数据集原文；
 prompt 引用的转写与字段文本是运行时数据。测试全用 mock 传输，不打真模型。
@@ -47,26 +54,34 @@ prompt 引用的转写与字段文本是运行时数据。测试全用 mock 传�
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from app.extraction import DRAFT_FIELD_KEYS
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL
+from evals import _judge_client
+from evals._judge_client import (
+    ChatCallable,
+    cache_key,
+    call_with_retry,
+    default_transport,
+    field_text,
+    pad_prompt,
+    parse_fields_response,
+)
 from evals.output import dump_json, md_cell
 from evals.run import FIELD_LABELS, build_fabrication_check, check_contract
-# 崩溃谷规避复用 #27 的常量与工具（不重造）：Ollama 0.35.0 + qwen3.6:35b-a3b 对总长
-# 2600–4200 字符的 prompt 确定性 CUDA 崩溃，不足下限时用无操作指令行确定性填充，
-# 见 score_semantic.JUDGE_PROMPT_CHAR_FLOOR 注释；服务端修复后两处一并移除。
-from evals.score_semantic import (
-    JUDGE_PROMPT_CHAR_FLOOR as PROMPT_CHAR_FLOOR,
-    _JUDGE_PAD_LINE as _PAD_LINE,
-    _field_text,
-)
+# 崩溃谷规避复用共享底座的常量与填充（不重造）：Ollama 0.35.0 + qwen3.6:35b-a3b
+# 对总长 2600–4200 字符的 prompt 确定性 CUDA 崩溃，不足下限时用无操作指令行确定性
+# 填充，见 evals._judge_client.PROMPT_CHAR_FLOOR 注释（唯一源，与判定层
+# score_semantic 共享；其别名 JUDGE_PROMPT_CHAR_FLOOR/_JUDGE_PAD_LINE 为既有文档
+# 锚点）；服务端修复后两处一并移除。
+PROMPT_CHAR_FLOOR = _judge_client.PROMPT_CHAR_FLOOR
+_PAD_LINE = _judge_client.PAD_LINE
 
 logger = logging.getLogger(__name__)
 
@@ -93,9 +108,6 @@ VERDICT_PASS = "通过"
 VERDICT_FAIL = "不通过"
 ACTION_KEPT = "kept"
 ACTION_NULLED = "nulled"
-
-#: chat 可调用类型（与 app.ollama_extractor 同型）。
-ChatCallable = Callable[..., Any]
 
 
 class VerifierUnavailableError(RuntimeError):
@@ -138,8 +150,19 @@ def verifier_format_schema() -> dict:
     }
 
 
-# ---- 核验 prompt（常量部分，零数据集原文；字段口径与抽取引擎 system prompt 同源） ----
+# ---- 核验 prompt（常量部分，零数据集原文） ----
 
+#: 八字段口径 = **抽取引擎 system prompt（app.ollama_extractor._build_system_prompt）
+#: 的对齐修正版**，非逐字同源——三处刻意分歧（verify-v1 照搬抽取口径在 #29 A/B 上
+#: 造成系统性误杀后修正，实测与决策见 docs/research/verify-gate-ab-2026-10-03.md §五）：
+#: ① 既往史较抽取口径多纳「一般健康背景」（体质较弱/经常感冒等；抽取侧仅列基础
+#:   疾病/慢性病史/手术史）；
+#: ② 主诉明确把持续时间/发作次数与口语时间规范换算划归主诉口径（抽取侧仅
+#:   「可含持续时间，不写具体数值与细节」）；
+#: ③ 诊断不要求医生说出规范疾病名、印象性表述即为有依据（抽取侧要求用规范疾病名
+#:   ——核验只验「转写有无依据、放没放对字段」，不验初稿是否规范病名）。
+#: 分歧有意保留、不抽共享文本（核验与抽取的判定对象不同：一个判放没放对，一个判
+#: 怎么写）；抽取侧互引见 _build_system_prompt 的字段口径注释。
 _FIELD_SCOPE_DOC = (
     "1. 主诉：一句话点明主要症状；持续时间与发作次数（如「3 天」「一天三次」）"
     "属于主诉口径，不算细节性数值，口语时间表述的规范换算（如「这两天」→「2 天」）"
@@ -183,14 +206,6 @@ def _verifier_system_prompt() -> str:
     )
 
 
-def _pad_user_prompt(text: str, system_len: int) -> str:
-    """服务端崩溃谷规避（复用 score_semantic 常量与填充行）：不足下限确定性填充。"""
-    deficit = PROMPT_CHAR_FLOOR - system_len - len(text)
-    if deficit > 0:
-        text += "\n" + _PAD_LINE * (deficit // len(_PAD_LINE) + 1)
-    return text
-
-
 def _verifier_user_prompt(items: list[dict], segments: list[dict], system_len: int = 0) -> str:
     lines = ["【问诊转写】"]
     for seg in segments:
@@ -204,18 +219,10 @@ def _verifier_user_prompt(items: list[dict], segments: list[dict], system_len: i
         lines.append(f"{idx}. {FIELD_LABELS[item['field_key']]}")
         lines.append(f"   初稿：{item['model_text']}")
         lines.append(f"   提取锚点：{anchors}")
-    text = "\n".join(lines)
-    return _pad_user_prompt(text, system_len)
+    return pad_prompt("\n".join(lines), system_len)  # 崩溃谷填充（共享底座）
 
 
-# ---- 核验层：可注入传输（SemanticJudge 同款模式） ----
-
-
-def _default_verifier_transport(base_url: str, timeout_s: float) -> ChatCallable:
-    """默认传输：ollama 库 Client.chat（延迟导入，mock 测试无需安装）。"""
-    from ollama import Client
-
-    return Client(host=base_url, timeout=timeout_s).chat
+# ---- 核验层：可注入传输（SemanticJudge 同款模式；传输底座在 evals._judge_client） ----
 
 
 def build_default_verifier(model: str, base_url: str, timeout_s: float) -> "FieldVerifier":
@@ -261,7 +268,7 @@ class FieldVerifier:
         if not items:
             return {}
         if self.transport is None:
-            self.transport = _default_verifier_transport(
+            self.transport = default_transport(
                 self.base_url, self._timeout_s or VERIFIER_TIMEOUT_S
             )
         system_prompt = _verifier_system_prompt()
@@ -276,7 +283,13 @@ class FieldVerifier:
             ],
             "format": verifier_format_schema(),
             "options": {"temperature": 0},
-            "think": False,  # 关思考提速；#19 已验证本栈 think=False 与 format 组合安全
+            # think=False 关思考提速。**与 ADR-0006 附注相左，按核验场景证据维持**
+            # （对照与证据同 score_semantic 判定层的 ADR 冲突注）：附注告诫的是
+            # 抽取场景的 think=False+format 组合风险；核验场景证据面不同——#19
+            # （qwen3:8b）2/2 安全 + 本门控 verify-v1/verify-v2 两臂 35B 核验
+            # （各 20 样本批）零 format 破坏。Ollama 升级后若核验输出解析失败率
+            # 抬头，按该注重开组合决策。
+            "think": False,
         }
         self.call_count += 1
         response = self.transport(**kwargs)
@@ -284,41 +297,25 @@ class FieldVerifier:
 
     @staticmethod
     def _parse_response(response: Any, expected_keys: list[str]) -> dict[str, dict]:
-        content = getattr(getattr(response, "message", None), "content", None)
-        if not isinstance(content, str) or not content.strip():
-            raise VerifierUnavailableError(f"核验层未返回文本内容：{content!r}")
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError as exc:
-            logger.warning("核验层输出不是合法 JSON：%r", content[:200])
-            raise VerifierUnavailableError(f"核验层输出不是合法 JSON：{exc}") from exc
-        fields = data.get("fields") if isinstance(data, dict) else None
-        if not isinstance(fields, list):
-            raise VerifierUnavailableError("核验层输出缺少 fields 数组")
-        result: dict[str, dict] = {}
-        for item in fields:
-            key = item.get("field_key") if isinstance(item, dict) else None
-            if key not in expected_keys:
-                continue  # 请求外的未知条目：忽略
-            if key in result:
-                raise VerifierUnavailableError(f"字段 {key} 的核验条目重复")
-            result[key] = _validate_verifier_item(item, key)
-        missing = [key for key in expected_keys if key not in result]
-        if missing:
-            raise VerifierUnavailableError(f"核验层缺条目：{('、'.join(missing))}")
-        return result
+        # 信封解析（消息口吻「核验层/核验条目」）走共享底座；逐条防御式校验
+        # （双维布尔/理由非空）是核验层特有，留在本模块。
+        return parse_fields_response(
+            response, expected_keys,
+            layer="核验层", entry_label="核验条目",
+            error=VerifierUnavailableError, validate_item=_validate_verifier_item,
+        )
 
 
 # ---- 核验条目派生与缓存 ----
 
 
 def build_verifier_items(product: dict) -> list[dict]:
-    """逐样本产物 → 核验条目列表（全部「模型非空」字段，判定器对 gold 不可见）。"""
+    """逐样本产物 → 核验条目列表（全部「模型非空」字段，核验器对 gold 不可见）。"""
     draft = product.get("draft") or {}
     items: list[dict] = []
     for field_key in DRAFT_FIELD_KEYS:
         raw = draft.get(field_key)
-        text = _field_text(raw)
+        text = field_text(raw)
         if text is None:
             continue
         items.append({
@@ -329,32 +326,18 @@ def build_verifier_items(product: dict) -> list[dict]:
     return items
 
 
-def _cache_key(model: str, sample_id: str, items: list[dict], segments: list[dict]) -> str:
-    payload = {
-        "prompt_version": VERIFIER_PROMPT_VERSION,
-        "model": model,
-        "sample_id": sample_id,
-        "items": items,
-        "segments": [
-            {k: seg.get(k) for k in ("id", "speaker", "text")} for seg in segments
-        ],
-    }
-    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+# 样本级缓存键与重试骨架走共享底座 evals._judge_client（键值/语义与抽离前逐字节
+# 一致：cache_key 以 VERIFIER_PROMPT_VERSION 参与；失败重试一次再失败由上层中止）。
 
 
 def _verify_with_retry(
     verifier: FieldVerifier, items: list[dict], segments: list[dict]
 ) -> dict[str, dict]:
-    last_exc: BaseException | None = None
-    for _ in range(VERIFIER_ATTEMPTS):
-        try:
-            return verifier.verify_sample(items, segments)
-        except Exception as exc:  # 传输/解析/校验失败一律重试一次，再失败由上层中止
-            last_exc = exc
-            logger.warning("核验调用失败（将重试）：%s", exc)
-    assert last_exc is not None
-    raise last_exc
+    return call_with_retry(
+        lambda: verifier.verify_sample(items, segments),
+        attempts=VERIFIER_ATTEMPTS,
+        on_error=lambda exc: logger.warning("核验调用失败（将重试）：%s", exc),
+    )
 
 
 # ---- 门控主流程：读源 run → 判定 → 写门控新 run 目录 ----
@@ -378,7 +361,7 @@ def _apply_gate(product: dict, judgments: dict[str, dict], gate_meta: dict) -> t
     field_rows: list[dict] = []
     for field_key in DRAFT_FIELD_KEYS:
         raw = draft.get(field_key)
-        if _field_text(raw) is None:
+        if field_text(raw) is None:
             gated_draft[field_key] = raw  # null/形态异常原样（不在核验范围）
             continue
         item = judgments.get(field_key)
@@ -391,7 +374,7 @@ def _apply_gate(product: dict, judgments: dict[str, dict], gate_meta: dict) -> t
         field_rows.append({
             "field_key": field_key,
             "field_label": FIELD_LABELS[field_key],
-            "model_text": _field_text(raw) or "",
+            "model_text": field_text(raw) or "",
             "anchor_segment_ids": list(raw.get("anchor_segment_ids") or []),
             "anchor_supported": supported,
             "correct_field": correct,
@@ -458,7 +441,7 @@ def gate_run(
     cached_entries = _load_cache(cache_path, refresh)
     products = _load_products(source_dir, manifest)
 
-    # 判定阶段（不落盘）：逐样本单次调用覆盖全部非空字段
+    # 核验阶段（不落盘）：逐样本单次调用覆盖全部非空字段
     judged: dict[str, dict[str, dict]] = {}
     cache_out: dict[str, dict] = {}
     for product in products:
@@ -466,7 +449,8 @@ def gate_run(
         if not items:
             continue
         sample_id = product["sample_id"]
-        key = _cache_key(verifier.model, sample_id, items, product.get("segments") or [])
+        key = cache_key(VERIFIER_PROMPT_VERSION, verifier.model, sample_id, items,
+                        product.get("segments") or [])
         hit = cached_entries.get(sample_id)
         if isinstance(hit, dict) and hit.get("key") == key:
             judged[sample_id] = hit["response"]
@@ -489,6 +473,9 @@ def gate_run(
     gate_meta = {
         "run_id": out_dir.name,
         "source_run_id": manifest["run_id"],
+        # judge_model 为历史键名（语义=核验器模型）：键名稳定以维持既有门控产物
+        # 可比性，见模块 docstring「术语约定」；落逐样本 JSON 的 verify_gate 块与
+        # run.json/verify-gate.json 同名同义。
         "judge_model": verifier.model,
     }
     entries = []
@@ -549,7 +536,7 @@ def gate_run(
     manifest_out = dict(manifest)
     manifest_out["run_id"] = out_dir.name
     manifest_out["samples"] = entries
-    manifest_out["verify_gate"] = {
+    manifest_out["verify_gate"] = {  # judge_model 语义=核验器模型（键名稳定，见模块 docstring）
         "source_run_id": manifest["run_id"],
         "source_dir": str(source_dir),
         "judge_model": verifier.model,
@@ -631,8 +618,10 @@ def _rules_doc() -> dict:
                 "转写不存在的内容即无依据；提取锚点是抽取引擎自证，仅供参考）"
             ),
             "correct_field": (
-                "字段内容是否归属该字段的口径（口径与抽取引擎 system prompt 同源；"
-                "放错字段=不通过）"
+                "字段内容是否归属该字段的口径（口径为抽取引擎 system prompt 的对齐"
+                "修正版，三处刻意分歧：既往史纳入一般健康背景、主诉的持续时间/发作"
+                "次数与口语时间换算划归主诉、诊断不要求规范疾病名——见 "
+                "evals/verify_gate.py _FIELD_SCOPE_DOC 注释；放错字段=不通过）"
             ),
         },
         "pass_rule": (
@@ -663,7 +652,7 @@ def render_gate_markdown(payload: dict) -> str:
         "",
         f"- 源 run：`{payload['source_run_id']}`（{payload['source_dir']}）",
         f"- 核验器：模型 {status['model']}（prompt {status['prompt_version']}，"
-        "think=false、temperature=0、JSON Schema 约束输出，判定器与抽取模型解耦）",
+        "think=false、temperature=0、JSON Schema 约束输出，核验器与抽取模型解耦）",
         f"- 样本：共 {counts['sample_count']} 条，判定 {counts['judged_sample_count']} 条"
         f"（{counts['nonempty_entry_count']} 个非空字段条目）",
         "",
@@ -744,7 +733,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--timeout", type=float, default=VERIFIER_TIMEOUT_S,
                         help="单次核验调用超时秒数")
     parser.add_argument("--refresh", action="store_true",
-                        help="忽略核验缓存重判（默认命中缓存零调用）")
+                        help="忽略核验缓存重新核验（默认命中缓存零调用）")
     args = parser.parse_args(argv)
 
     verifier = build_default_verifier(args.model, args.base_url, args.timeout)
@@ -763,10 +752,10 @@ def main(argv: list[str] | None = None) -> None:
     dims = counts["nulled_by_dimension"]
     print(
         f"核验门完成：{payload['source_run_id']} → {payload['gated_run_id']}"
-        f"（判定器模型 {payload['judge_status']['model']}，prompt {VERIFIER_PROMPT_VERSION}）"
+        f"（核验器模型 {payload['judge_status']['model']}，prompt {VERIFIER_PROMPT_VERSION}）"
     )
     print(
-        f"判定 {counts['judged_sample_count']} 条样本 / {counts['nonempty_entry_count']} 个"
+        f"核验 {counts['judged_sample_count']} 条样本 / {counts['nonempty_entry_count']} 个"
         f"非空字段：保留 {counts['kept_count']}、降 null {counts['nulled_count']}"
         f"（锚点无支撑 {dims['anchor_unsupported_only'] + dims['both']}、"
         f"归属错位 {dims['wrong_field_only'] + dims['both']}，双重 "

@@ -742,6 +742,33 @@ def test_unmergeable_contradiction_degrades_sample_not_batch(tmp_path):
     assert cc1["verdict_source"] == "v1" and cc1["judge"] is None
 
 
+def test_cache_filename_single_sourced_from_prompt_version():
+    """缓存文件名由 JUDGE_PROMPT_VERSION 派生（单一来源，版本不再写死进文件名第二处）；
+    当前版本下与既有 run 目录的 judge-v2-cache.json 同名——旧缓存文件不失效。"""
+    from evals.score_semantic import JUDGE_CACHE_FILENAME
+
+    assert JUDGE_CACHE_FILENAME == f"{JUDGE_PROMPT_VERSION}-cache.json"
+    assert JUDGE_CACHE_FILENAME == "judge-v2-cache.json"  # 向后兼容锚定（既有 run 目录）
+
+
+def test_rerun_hits_existing_multiversion_cache_file_zero_calls(tmp_path):
+    """既有 run 目录形态的 judge-v2-cache.json（judge-v1 分区残留 + judge-v2 分区）
+    在文件名收敛为版本派生后仍被读取命中——零模型调用、旧分区保留。"""
+    run_dir = build_run_dir(tmp_path, v2_products()[:1])
+    prime = make_judge(contents=[j1_judge_response()])
+    score_run_semantic(run_dir, judge=prime)
+    cache = run_dir / "judge-v2-cache.json"
+    data = json.loads(cache.read_text(encoding="utf-8"))
+    data["judge-v1"] = {"j1": {"key": "legacy", "response": {}}}  # 旧版本分区残留形态
+    dump(cache, data)
+
+    again = make_judge(contents=[])
+    score_run_semantic(run_dir, judge=again)
+    assert again.transport.calls == []  # 命中既有缓存文件，零模型调用
+    data2 = json.loads(cache.read_text(encoding="utf-8"))
+    assert data2["judge-v1"]["j1"]["key"] == "legacy"  # 旧分区写回不动
+
+
 def test_cache_version_isolation_preserves_old_version_entries(tmp_path):
     run_dir = build_run_dir(tmp_path, v2_products()[:1])
     cache = run_dir / "judge-v2-cache.json"

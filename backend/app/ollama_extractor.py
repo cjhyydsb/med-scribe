@@ -51,6 +51,10 @@ def _default_transport(base_url: str) -> ChatCallable:
 
 def _build_system_prompt() -> str:
     schema_text = json.dumps(load_ollama_format_schema(), ensure_ascii=False, indent=2)
+    # 字段口径与 evals 核验层（evals/verify_gate.py 的 _FIELD_SCOPE_DOC）是「对齐
+    # 修正版」关系而非逐字同源：核验侧三处刻意分歧（既往史纳入一般健康背景、
+    # 主诉的持续时间/发作次数与口语时间换算划归主诉、诊断不要求规范疾病名），
+    # 分歧有意不抽共享文本，明细与理由见对方注释（#29 A/B 实测）。
     prompt = (
         "你是门诊病历抽取引擎。从医生-患者问诊转写中抽取病历初稿的 8 个字段"
         "（主诉/现病史/既往史/过敏史/查体/辅助检查/诊断/处理意见）。\n"

@@ -61,6 +61,7 @@ import wave
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Protocol
 
 from fastapi.testclient import TestClient
 
@@ -108,6 +109,20 @@ class TimingExtractor:
 
     def __getattr__(self, name: str):
         return getattr(self.inner, name)
+
+
+class FewShotMonitor(Protocol):
+    """--fewshot 臂的运行时监控接口（#28 FewShotTransport 结构化实现）。
+
+    run 侧只依赖此协议而不 import evals.fewshot（延迟导入约束：非臂运行
+    零成本），替代原 ``fewshot: object | None`` 弱类型注解。run_sample 逐样本
+    调 reset()（样本边界）与 snapshot()（样例来源落 product["fewshot"]，
+    未注入为 None）；run_batch 调 describe()（manifest 的臂配置溯源节）。
+    """
+
+    def reset(self) -> None: ...
+    def snapshot(self) -> dict | None: ...
+    def describe(self) -> dict: ...
 
 
 def placeholder_wav_bytes() -> bytes:
@@ -212,13 +227,14 @@ def run_sample(
     timing: TimingExtractor | None = None,
     poll_interval_s: float = 0.05,
     poll_timeout_s: float = 600.0,
-    fewshot: object | None = None,
+    fewshot: FewShotMonitor | None = None,
 ) -> dict:
     """单样本跑批：上传占位音频 → 状态机到 draft_ready → 组装结构化产物。
 
     任何环节失败都不抛异常：失败信息记入 status/error，跑批可继续。
-    fewshot 传入 FewShotTransport（--fewshot 臂）时：上传前 reset（逐样本边界），
-    终态后把 snapshot（本样本注入的样例 ID 与统计）落 product["fewshot"]。
+    fewshot 传入 --fewshot 臂的监控器（FewShotTransport，见 FewShotMonitor
+    协议）时：上传前 reset（逐样本边界），终态后把 snapshot（本样本注入的
+    样例 ID 与统计）落 product["fewshot"]。
     """
     script = json.loads(Path(script_path).read_text(encoding="utf-8"))
     sample_id = script.get("id") or Path(script_path).stem
@@ -531,14 +547,14 @@ def run_batch(
     limit: int | None = None,
     poll_interval_s: float = 0.2,
     poll_timeout_s: float = 600.0,
-    fewshot: object | None = None,
+    fewshot: FewShotMonitor | None = None,
 ) -> dict:
     """对剧本目录全量跑批，产物落 <out_root>/<run_id>/，返回运行清单（即 run.json）。
 
     单样本失败不中断跑批（失败信息记入产物与清单）；首条样本成功后继续走
-    编辑 → 定稿 → 导出 PDF 链路。fewshot 传入 FewShotTransport（--fewshot 臂）
-    时 manifest 追加 fewshot 节（样例库与检索配置，可溯源），逐样本产物记录
-    样例来源。
+    编辑 → 定稿 → 导出 PDF 链路。fewshot 传入 --fewshot 臂的监控器
+    （FewShotTransport，见 FewShotMonitor 协议）时 manifest 追加 fewshot 节
+    （样例库与检索配置，可溯源），逐样本产物记录样例来源。
     """
     scripts = sorted(Path(scripts_dir).glob("*.json"))
     if not scripts:
@@ -650,11 +666,14 @@ def main(argv: list[str] | None = None) -> None:
              "可选值=样例库 JSON 路径（缺省 evals/data/fewshot/fewshot-library.json），"
              "对照组=不加本参数的 baseline 形态；需 --impl ollama",
     )
-    parser.add_argument("--fewshot-k", type=int, default=3,
-                        help="few-shot 臂每样本注入的样例条数（默认 3）")
-    args = parser.parse_args(argv)
+    # 臂位模块延迟导入（约束=不进模块级，verify_gate 等库用法零成本；CLI 内提前到
+    # 构参阶段，因 --fewshot-k 默认值须在 add_argument 求值时可得且与
+    # evals.fewshot.DEFAULT_K 同源——不再写死第二份 3）
+    from evals import fewshot as fewshot_mod
 
-    from evals import fewshot as fewshot_mod  # 臂位模块延迟导入（非臂运行零成本）
+    parser.add_argument("--fewshot-k", type=int, default=fewshot_mod.DEFAULT_K,
+                        help=f"few-shot 臂每样本注入的样例条数（默认 {fewshot_mod.DEFAULT_K}）")
+    args = parser.parse_args(argv)
 
     if args.fewshot is not None and args.impl != "ollama":
         parser.error("--fewshot 需要 --impl ollama（真实抽取才注入样例）")
