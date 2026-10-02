@@ -1,6 +1,6 @@
 # 端口接入说明：Transcriber / Extractor
 
-本文面向要把**假实现**替换为**真实模型**（FunASR 转写 / Ollama 抽取）的使用者：两个端口的接口签名、注入点、输出契约与红线、替换步骤清单。**真实模型的安装、配置与测试由使用者自行完成**，不在本仓库交付范围内（本仓库只保证假件模式下全流程可用、端口契约稳定）。
+本文面向要把**假实现**替换为**真实模型**（FunASR 转写 / Ollama 抽取）的使用者：两个端口的接口签名、注入点、输出契约与红线、替换/启用步骤清单。**抽取端口已内置 Ollama 真实现**（`backend/app/ollama_extractor.py`，环境变量开关启用，见下文）；转写的 FunASR 真实现与两者的模型安装、拉取、服务部署由使用者自行完成，不在本仓库交付范围内（本仓库保证假件模式下全流程可用、端口契约稳定）。
 
 配套速查笔记（已收录进仓库，覆盖"怎么用"的 API 细节）：
 
@@ -19,8 +19,8 @@ def create_app(config: AppConfig, transcriber: Transcriber, extractor: Extractor
 ```
 
 - `AppConfig(db_path, audio_dir)`：SQLite 数据库路径与音频存储目录（`backend/app/config.py`）。
-- `uvicorn app.main:app` 的默认入口 `_default_app()` 注入的是**假实现**（`FakeTranscriber` / `FakeExtractor`），数据落在 `backend/data/`。
-- 替换真实实现 = 写两个类、改一处注入，**HTTP API、数据库与前端全部不变**。
+- `uvicorn app.main:app` 的默认入口 `_default_app()`：转写注入**假实现**（`FakeTranscriber`）；抽取实现经环境变量 `EXTRACTION_IMPL` 选择——默认 `fake`（`FakeExtractor`，行为与现状一致），设为 `ollama` 则注入 `OllamaExtractor`（见下文），数据落在 `backend/data/`。
+- 替换真实实现 = 写一个类、经 `create_app` 注入（或环境变量选择），**HTTP API、数据库与前端全部不变**。
 
 调用链与状态机（`backend/app/service.py`）：上传 → `pending` → 后台线程转写 `transcribing` → `transcribed` → 后台线程抽取 `extracting` → `draft_ready`；任一环节抛异常，问诊落 `failed` 并记录错误消息。转写/抽取在线程池（`max_workers=2`）中执行，可以阻塞运行——真实模型按**最多 2 个问诊并发**评估内存/显存。
 
@@ -95,17 +95,33 @@ class Extractor(Protocol):
 
 > **红线提醒**：假 Extractor 的字段文本是固定样例、**不源自转写内容**——真实实现输出的字段文本必须**只来自转写分段本身的措辞**（改写/摘要可以，凭医学常识补足不可以），对话未提及一律输出 `null`（ADR-0004 禁编造）。
 
-### 替换为 Ollama 真实现的步骤清单
+### 启用已内置的 Ollama 真实现（backend/app/ollama_extractor.py）
 
-1. 安装 Ollama ≥ v0.5.0（要用 `think` 参数则 ≥ v0.9.0），按 ADR-0006 拉取模型（开发档 `qwen3.6:35b-a3b` / 部署档 `Qwen3-8B`），后端虚拟环境 `pip install ollama`。
-2. 新建 `backend/app/ollama_extractor.py`，实现 `extract(segments) -> Draft`：
-   - system prompt 写清规则：只依据转写内容、缺失输出 `null`、输出 JSON Schema（schema 同时作为文本进 prompt，官方建议）；可加 1–2 个严格符合 schema 的 few-shot 样例（见笔记§5）；
-   - user prompt 把 `segments` 逐段拼成带 `[id] [说话人] 文本` 的文本，让模型能回填锚点 id；
-   - `ollama.chat(model=..., messages=..., format=<内联展开后的 draft schema>, options={"temperature": 0})`；
-   - `think=False` 与 `format` 组合在部分版本有 bug——按"先省略 think → 异常再加 think=False → 仍异常用 /no_think 软开关"的顺序实测后固定写法（见笔记§4）；
-   - `json.loads(response.message.content)` 解析后构造 `Draft`；锚点 id 过滤为输入分段的真 id 集合，防模型编造。
-3. 修改 `_default_app()` 注入（同上，建议环境变量开关）。
-4. 用真实问诊转写验证抽取质量（8 字段召回、锚点正确性、未提及字段不编造），**这一步由使用者完成**。
+仓库已交付 `OllamaExtractor`，与假件同形、经同一 Extractor 端口注入，启用只需三步：
+
+1. 安装 Ollama ≥ v0.5.0（要用 `think` 参数则 ≥ v0.9.0），按 ADR-0006 拉取模型（开发档 `qwen3.6:35b-a3b` / 部署档 `Qwen3-8B`），在后端虚拟环境 `pip install ollama`（fake 档不装也不影响）。
+2. 设置环境变量后启动后端：
+   ```bat
+   set EXTRACTION_IMPL=ollama
+   set OLLAMA_BASE_URL=http://127.0.0.1:11434
+   set OLLAMA_MODEL=qwen3.6:35b-a3b
+   .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+   ```
+   - `EXTRACTION_IMPL`：`fake`（默认，行为与现状完全一致）| `ollama`；其他值启动即报错。
+   - `OLLAMA_BASE_URL`：Ollama 服务地址，默认 `http://127.0.0.1:11434`。
+   - `OLLAMA_MODEL`：模型名，默认 `qwen3.6:35b-a3b`（ADR-0006 开发档）。
+3. 用真实问诊转写验证抽取质量（8 字段召回、锚点正确性、未提及字段不编造），**这一步由使用者完成**。
+
+实现要点（与契约/笔记对应）：
+
+- 走 ollama Python 库**原生 API**（`Client(host=...).chat`，不走 OpenAI 兼容层，ADR-0006）。
+- `format` 传**契约的程序化内联展开视图**：`app.contracts.inline_schema_refs` 递归展开 `$defs/$ref`（ADR-0008 契约唯一源，代码中不存在第二份手抄 schema）；schema 同时作为文本进 system prompt（官方建议双保险）。
+- `options={"temperature": 0}`：抽取任务确定性优先。
+- system prompt 写清规则：只依据转写、缺失输出 `null`（ADR-0004）、说话人标记仅供参考、分段带编号、每字段给出引用的分段编号；user prompt 把分段逐条拼成 `[id] 说话人: 文本`，让模型能回填锚点 id。
+- **锚点校验**：模型输出的分段编号逐个对照输入分段真实 id，不实者剔除（字符串数字宽松转换、去重）；锚点全被剔除的字段降为 `null` 并累计计数（实例属性 `dropped_anchor_field_count` / `removed_anchor_id_count`，供评测报告读取）。
+- 输出出口前经 `validate_draft_payload` 自校验，违规抛错 → 问诊落 `failed`（与假件同一红线）。
+- 传输层可注入：构造参数 `transport` 传 chat 可调用即可 mock 测试（`backend/tests/test_ollama_extractor.py`），默认延迟导入 ollama 库。
+- `think` 与 `format` 的组合按笔记§4 顺序真机冒烟后写死在代码注释里（`backend/app/ollama_extractor.py` 顶部）。
 
 ## 替换后的回归验证
 

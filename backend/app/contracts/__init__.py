@@ -2,10 +2,13 @@
 
 契约文件同时是真实 LLM 接入方（Ollama structured output）的实现规范，
 代码经此模块引用，文档见 README 与 schema 文件内的中文 description。
+Ollama format 只消费契约的程序化内联展开视图（inline_schema_refs），
+不存在第二份手抄 schema（ADR-0008：契约文件是唯一源）。
 """
 
 from __future__ import annotations
 
+import copy
 import json
 from functools import lru_cache
 from pathlib import Path
@@ -23,6 +26,42 @@ class DraftContractError(ValueError):
 def load_draft_schema() -> dict:
     with _SCHEMA_PATH.open(encoding="utf-8") as f:
         return json.load(f)
+
+
+def inline_schema_refs(schema: dict) -> dict:
+    """把本地 $defs/$ref 递归内联展开成 Ollama format 可用的朴素 schema。
+
+    Ollama 的 structured output 未承诺支持 $ref/$defs 等高级关键字
+    （docs/research/ollama-structured-output.md §2），传 format 前必须展开。
+    $ref 处的兄弟键（如字段的中文 description）合并进展开结果（不覆盖目标）。
+    纯函数：不改动传入的契约对象，返回深拷贝。
+    """
+    defs = schema.get("$defs", {})
+
+    def walk(node: object) -> object:
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                name = ref.split("/")[-1]
+                if name not in defs:
+                    raise DraftContractError(f"契约 $ref 指向未定义的 $defs 条目：{ref}")
+                merged = {k: v for k, v in node.items() if k != "$ref"}
+                resolved = copy.deepcopy(defs[name])
+                for key, value in merged.items():
+                    resolved.setdefault(key, value)
+                return walk(resolved)
+            return {k: walk(v) for k, v in node.items() if k != "$defs"}
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        return node
+
+    return walk(schema)
+
+
+@lru_cache(maxsize=1)
+def load_ollama_format_schema() -> dict:
+    """契约的内联展开视图（缓存共享，调用方不得原地修改）。"""
+    return inline_schema_refs(load_draft_schema())
 
 
 def validate_draft_payload(payload: object) -> None:

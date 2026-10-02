@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -39,13 +40,34 @@ def create_app(config: AppConfig, transcriber: Transcriber, extractor: Extractor
     return app
 
 
+def _default_extractor() -> Extractor:
+    """按环境变量选择抽取实现（docs/integration.md）：
+
+    - EXTRACTION_IMPL：fake（默认，行为与现状一致）| ollama（真实 LLM 抽取）
+    - OLLAMA_BASE_URL：ollama 档服务地址，默认 http://127.0.0.1:11434
+    - OLLAMA_MODEL：ollama 档模型名，默认 qwen3.6:35b-a3b（ADR-0006 开发档）
+    """
+    impl = os.environ.get("EXTRACTION_IMPL", "fake").strip().lower()
+    if impl == "fake":
+        return FakeExtractor()
+    if impl == "ollama":
+        from app.ollama_extractor import OllamaExtractor
+
+        return OllamaExtractor(
+            model=os.environ.get("OLLAMA_MODEL", "qwen3.6:35b-a3b"),
+            base_url=os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+        )
+    raise RuntimeError(f"未知的 EXTRACTION_IMPL={impl!r}，可选值：fake / ollama")
+
+
 def _default_app() -> FastAPI:
-    """uvicorn 入口使用的默认应用：数据落在 backend/data/，转写与抽取均用假实现。"""
+    """uvicorn 入口使用的默认应用：数据落在 backend/data/，转写用假实现，
+    抽取实现经 EXTRACTION_IMPL 环境变量选择（默认假件）。"""
     data_dir = Path(__file__).resolve().parent.parent / "data"
     return create_app(
         AppConfig(db_path=data_dir / "med-scribe.db", audio_dir=data_dir / "audio"),
         FakeTranscriber(),
-        FakeExtractor(),
+        _default_extractor(),
     )
 
 
