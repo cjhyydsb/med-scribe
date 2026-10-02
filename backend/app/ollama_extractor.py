@@ -29,10 +29,15 @@ ChatCallable = Callable[..., Any]
 
 _DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 
-# think 与 format 的组合结论（真机冒烟，2026-10-02，模型 qwen3.6:35b-a3b）：
-# 按笔记§4 顺序实测「不带 think → think=False → /no_think」后写死——
-# 结论见 _THINK_MODE 与 _PROMPT_THINK_SUFFIX 的注释（冒烟记录见票 T1 报告）。
-_THINK_MODE: str | None = None  # 冒烟后固定；None = 请求不带 think 参数
+# think 与 format 的组合结论（真机冒烟后写死；冒烟顺序见笔记§4：
+# 先不带 think → think=False → system 尾部 /no_think 软开关）：
+# 冒烟记录（2026-10-02，Ollama 服务端 0.35.0，模型 qwen3.6:35b-a3b，RTX 4080S 32GB）：
+# 组合 A「请求不带 think 键」首个产出合法 JSON 且过契约（首跑 165.8s 含模型加载，
+# 响应含 message.thinking 字段——模型确实思考了，但 grammar 约束保证 content 仍是
+# 严格符合 schema 的 JSON，思考文本走独立字段不污染 content），按"取第一个成功组合"
+# 的既定顺序选定 A，不再加 think=False（该组合在部分版本会破坏 format，笔记§4），
+# 也不用 /no_think 软开关。锚点全部真实（removed=0），未提及字段正确输出 null。
+_THINK_MODE: str | None = None  # None=请求不带 think 键；"think_false"=think=False；"no_think"=软开关
 
 
 class OllamaExtractionError(ValueError):
@@ -48,7 +53,7 @@ def _default_transport(base_url: str) -> ChatCallable:
 
 def _build_system_prompt() -> str:
     schema_text = json.dumps(load_ollama_format_schema(), ensure_ascii=False, indent=2)
-    return (
+    prompt = (
         "你是门诊病历抽取引擎。从医生-患者问诊转写中抽取病历初稿的 8 个字段"
         "（主诉/现病史/既往史/过敏史/查体/辅助检查/诊断/处理意见）。\n"
         "规则：\n"
@@ -59,6 +64,9 @@ def _build_system_prompt() -> str:
         "4. 字段文本沿用转写原文措辞，可做轻度摘要归一，不得添加转写中没有的信息。\n"
         "输出必须严格遵守以下 JSON Schema：\n" + schema_text
     )
+    if _THINK_MODE == "no_think":  # Qwen3 chat template 软开关（笔记§3 方法 2）
+        prompt += "\n/no_think"
+    return prompt
 
 
 def _build_user_prompt(segments: list[TranscriptSegmentWithId]) -> str:
@@ -104,15 +112,18 @@ class OllamaExtractor:
 
         transport = self._transport or _default_transport(self._base_url)
         self._transport = transport
-        response = transport(
-            model=self._model,
-            messages=[
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": [
                 {"role": "system", "content": _build_system_prompt()},
                 {"role": "user", "content": _build_user_prompt(segments)},
             ],
-            format=load_ollama_format_schema(),
-            options={"temperature": 0},
-        )
+            "format": load_ollama_format_schema(),
+            "options": {"temperature": 0},
+        }
+        if _THINK_MODE == "think_false":  # 与 format 组合在部分版本有 bug（笔记§4），冒烟后才启用
+            kwargs["think"] = False
+        response = transport(**kwargs)
         data = self._parse_content(response)
         return self._build_draft(data, {seg.id for seg in segments})
 
