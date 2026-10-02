@@ -34,13 +34,21 @@
   gold 期望空时模型 null=命中，gold 非空时模型 null=错（遗漏），单独计数报告。
 
 幂等：score_run_semantic 对同一 run 目录重复运行产物逐字节一致——判定层响应缓存在
-run 目录 judge-v2-cache.json（键 = prompt 版本 + 模型 + 样本条目 + 转写内容哈希），
-第二次运行零模型调用；--refresh-judge 显式重调。judge=None（或 CLI --no-judge）为
-显式跳过判定层，产物退化为仅确定层并显式标记（judge_status.available=false，
-reason=explicitly-skipped）。
+run 目录 judge-v2-cache.json（按 prompt 版本分区；条目键 = prompt 版本 + 模型 + 样本
+条目 + 转写内容哈希），第二次运行零模型调用；--refresh-judge 显式重调。旧版本
+（judge-v1）缓存条目保留不删、按版本隔离不复用。
 
-优雅降级：判定传输不可用 / 响应不合法（重试一次后仍失败）→ 整批退化为仅确定层，
-judge_status.available=false + reason 落盘，不抛异常不静默；降级不写缓存（可重试）。
+优雅降级与矛盾处置（judge-v2）：judge=None（或 CLI --no-judge）为显式跳过判定层
+（judge_status.available=false，reason=explicitly-skipped）。单样本判定失败（重试
+一次后）只降级该样本（samples[].judge_degraded 显式标记、档位沿 v1），绝不拖垮
+整批；只有全部待判定样本都失败才整批退化为仅确定层（judge_status.available=false
++ reason 落盘，不抛异常不静默）。判定响应依据/严重度自相矛盾（grounded 与
+severity 互斥破坏——#28 在 imcs21-dev-0010、#29 在 0007 确定性复现）时：先附矛盾
+说明的修正指令重判一次（temperature 0 的第二次调用）；重判后仍矛盾且可归并
+（grounded=true 且 severity≠none）→ 按安全方向确定性归并（取 grounded=false、保留
+severity，宁多报编造不漏报），样本显式标记（judge_merged /
+judge_status.merged_samples），归并规则同源落盘 rules 并注记 md 报告。降级样本不写
+缓存（下次运行可重试判定层）。
 
 数据边界（ADR-0009）：判定 prompt 的常量部分（rubric/schema）不含任何数据集原文；
 prompt 中引用的字段文本与转写内容是运行时数据。测试全用 mock 传输，不打真模型。
@@ -85,7 +93,10 @@ SEVERITY_MINOR = "minor"
 SEVERITY_NONE = "none"
 
 #: 判定 prompt 版本：rubric/措辞变更必须递增（缓存键与产物溯源都引用它）。
-JUDGE_PROMPT_VERSION = "judge-v1"
+#: judge-v2：grounded 与 severity 互斥规则明确化——全部内容有依据才 true、混合内容
+#: （部分有依据+部分无依据）判 false、severity 只评编造不评缺漏；修 #28（0010）/
+#: #29（0007）A/B 暴露的确定性自相矛盾。
+JUDGE_PROMPT_VERSION = "judge-v2"
 
 #: 判定器默认模型与传输（真实传输指向本机回环 Ollama，隧道由 evals.tunnel 维护）。
 DEFAULT_JUDGE_MODEL = DEFAULT_MODEL
@@ -93,7 +104,8 @@ DEFAULT_JUDGE_MODEL = DEFAULT_MODEL
 #: 单次判定调用超时（秒）：35B 判定一次覆盖一样本全部字段，经隧道长批留足余量。
 JUDGE_TIMEOUT_S = 600.0
 
-#: 判定调用总尝试次数（首次 + 失败重试一次；再失败即整批降级）。
+#: 判定调用总尝试次数（首次 + 失败重试一次）。矛盾（依据/严重度不自洽）时第二次
+#: 调用附修正指令；重判后仍可归并矛盾则确定性归并、再失败由上层只降级该样本。
 JUDGE_ATTEMPTS = 2
 
 #: 判定响应缓存文件名（落 run 目录，gitignored；幂等的实现载体）。
@@ -117,6 +129,21 @@ _VERDICT_ORDER = (VERDICT_HIT, VERDICT_PARTIAL, VERDICT_MISS, VERDICT_SKIP)
 
 class JudgeResponseError(ValueError):
     """判定层响应不合法：非 JSON / 缺条目 / 档位或严重度越界 / 依据自相矛盾。"""
+
+
+class JudgeContradictionError(JudgeResponseError):
+    """依据/严重度自洽校验失败（结构合法）：携带已解析条目与矛盾清单。
+
+    errors = [(矛盾说明, 可否安全归并)]。全部可归并（grounded=true 且
+    severity≠none）且重判后仍矛盾时，由 _call_with_retry 按安全方向确定性归并
+    而非降级；含不可归并矛盾（grounded=false 且 severity=none，无安全方向）
+    则重判后仍失败 → 样本级降级。
+    """
+
+    def __init__(self, errors: list[tuple[str, bool]], result: dict[str, dict]):
+        super().__init__("；".join(message for message, _ in errors))
+        self.errors = errors
+        self.result = result
 
 
 # ---- 判定层 JSON Schema（Ollama structured output 的 format 参数） ----
@@ -158,11 +185,17 @@ def judge_format_schema() -> dict:
             },
             "transcript_grounded": {
                 "type": "boolean",
-                "description": "初稿文本全部内容是否都有转写依据（允许归纳改写）",
+                "description": (
+                    "初稿文本全部内容是否都有转写依据（允许归纳改写）；"
+                    "存在任何无依据内容（含混合内容：部分有依据+部分无依据）时为 false"
+                ),
             },
             "fabrication_severity": {
                 "type": "string", "enum": [SEVERITY_MAJOR, SEVERITY_MINOR, SEVERITY_NONE],
-                "description": "存在无转写依据的编造内容时：major=可能改变诊断或处理，minor=其余；无编造为 none",
+                "description": (
+                    "存在无转写依据的编造内容时：major=可能改变诊断或处理，minor=其余；"
+                    "无编造为 none。只评价编造，不评价信息缺漏"
+                ),
             },
         },
         "required": [
@@ -203,15 +236,27 @@ def _judge_system_prompt() -> str:
         "信息实体（症状、部位、时间、数值、药物、诊断、处置等，短词或短语）；"
         "matched_pairs 只列语义等价的配对，不做近似拼凑。\n"
         "转写依据与编造严重度（所有字段）：transcript_grounded = 初稿文本的全部内容是否"
-        "都能在问诊转写中找到依据（允许归纳改写）；存在无转写依据的编造内容时"
-        "fabrication_severity 必填——major=可能改变诊断或处理（如虚构症状/体征/检查结果/"
-        "药物），minor=其余；无编造内容时为 none（此时不得标 major/minor）。\n"
+        "都能在问诊转写中找到依据（允许归纳改写）；transcript_grounded=true 当且仅当字段"
+        "全部内容都有转写依据——只要存在任何无转写依据的内容，包括「部分内容有依据、"
+        "部分内容无依据」的混合内容（如主体诊断有依据但附加了无依据的诊断），就必须判"
+        "false。存在无转写依据的编造内容时 fabrication_severity 必填——major=可能改变"
+        "诊断或处理（如虚构症状/体征/检查结果/药物），minor=其余；severity 只评价编造"
+        "（无转写依据的内容），不评价信息缺漏（缺漏由档位反映）；无编造内容时为 none，"
+        "且此时 transcript_grounded 必须为 true（不得标 major/minor）。\n"
         "每个传入字段恰好输出一条判定（fields 数组），输出严格遵守以下 JSON Schema：\n"
         + schema_text
     )
 
 
-def _judge_user_prompt(items: list[dict], segments: list[dict], system_len: int = 0) -> str:
+def _judge_user_prompt(
+    items: list[dict], segments: list[dict], system_len: int = 0,
+    correction: str | None = None,
+) -> str:
+    """判定 user prompt：带编号转写分段 + 逐字段 gold/初稿；不足崩溃谷下限时填充。
+
+    correction 非空时附在尾部——矛盾后的修正指令（附矛盾说明 + 互斥规则复述），
+    长度计入崩溃谷填充的抵扣（填充在修正指令之后按总长补足）。
+    """
     lines = ["【问诊转写】"]
     for seg in segments:
         lines.append(f"[{seg.get('id')}] {seg.get('speaker')}: {seg.get('text')}")
@@ -226,6 +271,8 @@ def _judge_user_prompt(items: list[dict], segments: list[dict], system_len: int 
         lines.append(f"   gold：{gold}")
         lines.append(f"   初稿：{item['model_text']}")
     text = "\n".join(lines)
+    if correction:
+        text += "\n\n" + correction
     deficit = JUDGE_PROMPT_CHAR_FLOOR - system_len - len(text)
     if deficit > 0:  # 服务端崩溃谷规避：见 JUDGE_PROMPT_CHAR_FLOOR 注释
         text += "\n" + _JUDGE_PAD_LINE * (deficit // len(_JUDGE_PAD_LINE) + 1)
@@ -254,7 +301,11 @@ def _string_list(value: object, where: str) -> list[str]:
 
 
 def _validate_judge_item(item: object, field_key: str) -> dict:
-    """单条判定结果的防御式校验：键全、档位/严重度在枚举内、依据与严重度自洽。"""
+    """单条判定结果的防御式校验：键全、档位/严重度在枚举内、形态合法。
+
+    依据与严重度的自洽（互斥规则）不在本函数——由 _grounded_severity_errors 在
+    _parse_response 出口统一校验（矛盾要携带已解析条目走重判/归并链）。
+    """
     if not isinstance(item, dict):
         raise JudgeResponseError(f"字段 {field_key} 的判定条目不是对象：{item!r}")
     verdict = item.get("verdict")
@@ -277,15 +328,59 @@ def _validate_judge_item(item: object, field_key: str) -> dict:
     severity = item.get("fabrication_severity")
     if severity not in (SEVERITY_MAJOR, SEVERITY_MINOR, SEVERITY_NONE):
         raise JudgeResponseError(f"字段 {field_key} 的编造严重度越界：{severity!r}")
-    if grounded and severity != SEVERITY_NONE:
-        raise JudgeResponseError(
-            f"字段 {field_key} 有转写依据却标注编造严重度 {severity!r}（应为 none）"
-        )
-    if not grounded and severity == SEVERITY_NONE:
-        raise JudgeResponseError(
-            f"字段 {field_key} 无转写依据却未标注编造严重度（应为 major/minor）"
-        )
     return item
+
+
+def _grounded_severity_errors(result: dict[str, dict]) -> list[tuple[str, bool]]:
+    """依据/严重度自洽校验：返回 (矛盾说明, 可否安全归并) 列表（空列表=自洽）。
+
+    可归并 = grounded=true 且 severity≠none（judge-v1 在混合接地字段上的确定性
+    自相矛盾形态）：安全方向为取 grounded=false、保留 severity（宁多报编造不漏报）。
+    grounded=false 且 severity=none 无安全归并方向（不能凭空发明 severity）→
+    不可归并，重判仍失败则样本级降级。
+    """
+    errors: list[tuple[str, bool]] = []
+    for key, item in result.items():
+        grounded = item["transcript_grounded"]
+        severity = item["fabrication_severity"]
+        if grounded and severity != SEVERITY_NONE:
+            errors.append((
+                f"字段 {key} 标注 transcript_grounded=true 却给出编造严重度 {severity!r}"
+                "（全部内容有依据才为 true，存在无依据内容应为 false）",
+                True,
+            ))
+        elif not grounded and severity == SEVERITY_NONE:
+            errors.append((
+                f"字段 {key} 标注 transcript_grounded=false 却未标注编造严重度"
+                "（应为 major/minor）",
+                False,
+            ))
+    return errors
+
+
+def _merge_grounded_contradictions(result: dict[str, dict]) -> dict[str, dict]:
+    """确定性归并（安全方向）：grounded=true 且 severity≠none → 取 grounded=false。
+
+    保留 severity（宁可多报编造不漏报）；只改 transcript_grounded，其余判定条目
+    （档位/实体/匹配对/理由）原样保留。归并规则同源落盘 rules.judge.
+    contradiction_handling 并注记 md 报告。
+    """
+    for item in result.values():
+        if item["transcript_grounded"] and item["fabrication_severity"] != SEVERITY_NONE:
+            item["transcript_grounded"] = False
+    return result
+
+
+def _contradiction_correction(messages: list[str]) -> str:
+    """第二次判定的修正指令：字段级矛盾说明 + 互斥规则复述（temperature 0 重判用）。"""
+    return (
+        "【修正指令】上一次判定存在自相矛盾，请修正后重新输出全部字段："
+        + "；".join(messages)
+        + "。互斥规则：transcript_grounded=true 当且仅当字段全部内容都有转写依据；"
+        "存在任何无转写依据的内容（包括部分内容有依据、部分内容无依据的混合内容）时"
+        "必须判 false，并按无依据部分评定 fabrication_severity（major=可能改变诊断或"
+        "处理，minor=其余）；severity 只评价编造，不评价信息缺漏。"
+    )
 
 
 class SemanticJudge:
@@ -308,11 +403,17 @@ class SemanticJudge:
         self._timeout_s = timeout_s
         self.call_count = 0
 
-    def judge_sample(self, items: list[dict], segments: list[dict]) -> dict[str, dict]:
+    def judge_sample(
+        self, items: list[dict], segments: list[dict],
+        correction: str | None = None,
+    ) -> dict[str, dict]:
         """一次判定调用 → {field_key: 判定条目}（请求的全部字段键必须恰好各有一条）。
 
+        correction 非空时附在 user prompt 尾部：依据/严重度矛盾后的修正指令
+        （重判用，temperature 0 允许这第二次调用）。
         请求外的未知条目忽略（不改变本层权威范围）；缺条目/重复条目/形态不合法
-        抛 JudgeResponseError（由上层重试并降级）。
+        抛 JudgeResponseError；依据与严重度自相矛盾抛 JudgeContradictionError
+        （子类——结构合法，携带已解析条目供重判/归并链处置）。
         """
         if not items:
             return {}
@@ -327,7 +428,9 @@ class SemanticJudge:
                 {"role": "system", "content": system_prompt},
                 {
                     "role": "user",
-                    "content": _judge_user_prompt(items, segments, len(system_prompt)),
+                    "content": _judge_user_prompt(
+                        items, segments, len(system_prompt), correction
+                    ),
                 },
             ],
             "format": judge_format_schema(),
@@ -362,6 +465,9 @@ class SemanticJudge:
         missing = [key for key in expected_keys if key not in result]
         if missing:
             raise JudgeResponseError(f"判定层缺条目：{('、'.join(missing))}")
+        errors = _grounded_severity_errors(result)
+        if errors:
+            raise JudgeContradictionError(errors, result)
         return result
 
 
@@ -438,15 +544,60 @@ def _cache_key(model: str, sample_id: str, items: list[dict], segments: list[dic
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _call_with_retry(judge: SemanticJudge, items: list[dict], segments: list[dict]) -> dict:
+def _load_cache_versions(path: Path) -> dict[str, dict]:
+    """读判定缓存文件 → {prompt_version: {sample_id: 条目}}（多版本分区并存）。
+
+    缓存按版本隔离（judge-v1 旧条目保留不删、不复用）：版本递增后旧分区原样
+    留在文件里，判定只读写当前版本分区。兼容旧单版本格式
+    （{"prompt_version": ..., "entries": ...}，judge-v1 及以前）：整体迁移为该
+    版本的分区；文件缺失/损坏返回空（下次重建）。
+    """
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    if isinstance(raw.get("prompt_version"), str) and isinstance(raw.get("entries"), dict):
+        return {raw["prompt_version"]: raw["entries"]}
+    return {
+        key: value for key, value in raw.items()
+        if isinstance(key, str) and isinstance(value, dict)
+    }
+
+
+def _call_with_retry(
+    judge: SemanticJudge, items: list[dict], segments: list[dict]
+) -> tuple[dict[str, dict], bool]:
+    """判定一样本：失败重试一次；矛盾附修正指令重判一次；仍矛盾按安全方向归并。
+
+    返回 (判定条目映射, 归并标记)。传输/结构失败重试后仍失败、或含不可归并矛盾
+    （grounded=false 且 severity=none）重判后仍失败 → 抛最后异常（上层只降级该
+    样本，见 score_run_semantic 的样本级隔离）；可归并矛盾重判后仍矛盾 →
+    _merge_grounded_contradictions 确定性归并（grounded=false、保留 severity）。
+    """
+    correction: str | None = None
     last_exc: BaseException | None = None
     for _ in range(JUDGE_ATTEMPTS):
         try:
-            return judge.judge_sample(items, segments)
-        except Exception as exc:  # 传输/解析/校验失败一律重试一次，再失败由上层降级
+            return judge.judge_sample(items, segments, correction=correction), False
+        except JudgeContradictionError as exc:
+            last_exc = exc
+            correction = _contradiction_correction(
+                [message for message, _ in exc.errors]
+            )
+            logger.warning("判定层依据/严重度自相矛盾（将附修正指令重判）：%s", exc)
+        except Exception as exc:  # 传输/解析/结构失败一律重试一次（无修正指令）
             last_exc = exc
             logger.warning("判定调用失败（将重试）：%s", exc)
     assert last_exc is not None
+    if isinstance(last_exc, JudgeContradictionError) \
+            and all(mergeable for _, mergeable in last_exc.errors):
+        logger.warning(
+            "重判后仍矛盾，按安全方向确定性归并（grounded=false，保留 severity）：%s",
+            last_exc,
+        )
+        return _merge_grounded_contradictions(last_exc.result), True
     raise last_exc
 
 
@@ -458,9 +609,10 @@ def score_run_semantic(
 ) -> dict:
     """读 run 目录 → v2 评分载荷（v1 确定层原样复用 + 判定层语义档）。
 
-    judge=None 显式跳过判定层；判定调用失败（重试一次后）整批降级为仅确定层，
-    两种情形都显式落在 judge_status（不静默）。幂等：判定响应缓存于 run 目录，
-    重复运行产物逐字节一致（缓存命中时零模型调用）。
+    judge=None 显式跳过判定层。单样本判定失败（重试/重判后仍失败）只降级该样本
+    （judge_degraded 标记、档位沿 v1），不拖垮整批；全部待判定样本失败才整批降级
+    为仅确定层。两种降级都显式落在 judge_status（不静默）。幂等：判定响应缓存于
+    run 目录（按 prompt 版本分区），重复运行产物逐字节一致（缓存命中时零模型调用）。
     """
     run_dir = Path(run_dir)
     v1 = score_run(run_dir)  # v1 确定层：判定逻辑与产物逐字节不变
@@ -479,21 +631,17 @@ def score_run_semantic(
         else:
             plans.append((v1_sample, product, *build_judge_items(product)))
 
-    judge_ok = judge is not None
-    reason: str | None = "explicitly-skipped" if judge is None else None
     cache_path = run_dir / JUDGE_CACHE_FILENAME
     cached_entries: dict[str, dict] = {}
     if judge is not None and not refresh_judge and cache_path.is_file():
-        try:
-            cache = json.loads(cache_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            cache = {}
-        if isinstance(cache, dict) and cache.get("prompt_version") == JUDGE_PROMPT_VERSION \
-                and isinstance(cache.get("entries"), dict):
-            cached_entries = cache["entries"]
+        # 版本隔离：只读当前 prompt 版本分区（旧版本条目保留在文件里不复用）
+        cached_entries = _load_cache_versions(cache_path).get(JUDGE_PROMPT_VERSION, {})
 
     judged: dict[str, dict[str, dict]] = {}
+    merged_flags: dict[str, bool] = {}
+    degraded: dict[str, str] = {}
     cache_out: dict[str, dict] = {}
+    last_failure: Exception | None = None
     if judge is not None:
         for v1_sample, _product, items, _auth in plans:
             if not items:
@@ -504,27 +652,42 @@ def score_run_semantic(
             hit = cached_entries.get(sample_id)
             if isinstance(hit, dict) and hit.get("key") == key:
                 judged[sample_id] = hit["response"]
+                merged_flags[sample_id] = bool(hit.get("merged"))
                 cache_out[sample_id] = hit
                 continue
             try:
-                response = _call_with_retry(judge, items, _product.get("segments") or [])
+                response, merged = _call_with_retry(
+                    judge, items, _product.get("segments") or []
+                )
             except Exception as exc:
-                judge_ok = False
-                reason = f"judge-unavailable: {exc}"
-                judged = {}      # 整批降级：不混用部分判定结果
-                cache_out = {}   # 降级不写缓存（下次可重试判定层）
-                break
+                # 样本级隔离：该样本矛盾/失败只降级自身（judge_degraded 标记，
+                # 档位沿 v1），绝不再拖垮整批；不写缓存（下次运行可重试）
+                degraded[sample_id] = f"judge-failed: {exc}"
+                last_failure = exc
+                logger.warning("样本 %s 判定失败（仅降级该样本）：%s", sample_id, exc)
+                continue
             judged[sample_id] = response
-            cache_out[sample_id] = {"key": key, "response": response}
-        if judge_ok and cache_out:
-            merged = dict(cached_entries)
-            merged.update(cache_out)
-            dump_json(cache_path, {
-                "prompt_version": JUDGE_PROMPT_VERSION, "entries": merged,
-            })
+            merged_flags[sample_id] = merged
+            cache_out[sample_id] = {"key": key, "response": response, "merged": merged}
+        if cache_out:  # 成功样本写缓存（失败/降级样本不写：可重试）
+            versioned = _load_cache_versions(cache_path)
+            versioned[JUDGE_PROMPT_VERSION] = {**cached_entries, **cache_out}
+            dump_json(cache_path, versioned)
+
+    if judge is None:
+        judge_ok, reason = False, "explicitly-skipped"
+    elif degraded and not judged:
+        # 全部待判定样本都失败：整批退化为仅确定层（此时 judged 为空，无判定层可引）
+        judge_ok, reason = False, f"judge-unavailable: {last_failure}"
+    else:
+        judge_ok, reason = True, None
 
     samples_v2 = [
-        _build_v2_sample(v1_sample, authoritative, judged, judge_ok)
+        _build_v2_sample(
+            v1_sample, authoritative, judged,
+            degraded.get(v1_sample["sample_id"]),
+            merged_flags.get(v1_sample["sample_id"], False),
+        )
         for v1_sample, _product, items, authoritative in plans
     ]
     judged_field_count = sum(
@@ -540,8 +703,14 @@ def score_run_semantic(
             "model": judge.model if judge is not None else None,
             "base_url": judge.base_url if judge is not None else None,
             "prompt_version": JUDGE_PROMPT_VERSION,
-            "judged_sample_count": len(judged) if judge_ok else 0,
-            "judged_field_count": judged_field_count if judge_ok else 0,
+            "judged_sample_count": len(judged),
+            "judged_field_count": judged_field_count,
+            "degraded_sample_count": len(degraded),
+            "degraded_samples": degraded,
+            "merged_sample_count": sum(1 for flag in merged_flags.values() if flag),
+            "merged_samples": [
+                sample_id for sample_id, flag in merged_flags.items() if flag
+            ],
         },
         "samples": samples_v2,
         "summary": _summarize(samples_v2, v1),
@@ -552,30 +721,37 @@ def _build_v2_sample(
     v1_sample: dict,
     authoritative: set[str],
     judged: dict[str, dict[str, dict]],
-    judge_ok: bool,
+    degraded_reason: str | None,
+    merged: bool,
 ) -> dict:
-    """v1 样本 → v2 样本：逐字段挂语义档（判定层权威范围外沿用 v1）+ 判定条目 + 幻觉标注。"""
+    """v1 样本 → v2 样本：逐字段挂语义档（判定层权威范围外沿用 v1）+ 判定条目 + 幻觉标注。
+
+    样本级标记：judge_degraded（该样本判定失败仅降级自身，档位沿 v1）/
+    judge_merged（该样本重判后仍矛盾、已按安全方向归并）。
+    """
     result: dict = {
         "sample_id": v1_sample["sample_id"],
         "disease": v1_sample["disease"],
         "status": v1_sample["status"],
         "scored": v1_sample["scored"],
         "skip_reason": v1_sample["skip_reason"],
+        "judge_degraded": degraded_reason,
+        "judge_merged": merged,
         "counts": {verdict: 0 for verdict in _VERDICT_ORDER},
         "fields": [],
     }
     if not v1_sample["scored"]:
         return result
-    response = judged.get(v1_sample["sample_id"]) if judge_ok else None
+    response = judged.get(v1_sample["sample_id"])
     fields: list[dict] = []
     for field in v1_sample["fields"]:
         key = field["field_key"]
         judge_item = response.get(key) if response else None
-        if judge_ok and judge_item is not None and key in authoritative:
+        if judge_item is not None and key in authoritative:
             verdict, source = judge_item["verdict"], "judge"
         else:
             verdict, source = field["verdict"], "v1"
-        hallucination = _hallucination_entry(field, judge_item, key, authoritative, judge_ok)
+        hallucination = _hallucination_entry(field, judge_item, key, authoritative)
         fields.append({
             "field_key": key,
             "field_label": field["field_label"],
@@ -597,16 +773,16 @@ def _build_v2_sample(
 
 def _hallucination_entry(
     field: dict, judge_item: dict | None, key: str,
-    authoritative: set[str], judge_ok: bool,
+    authoritative: set[str],
 ) -> dict | None:
     """编造条目标注：来源（v1 null 纪律 / 判定层无转写依据）+ 严重度（major/minor）。"""
     judge_ungrounded = (
-        judge_ok and judge_item is not None and key in authoritative
+        judge_item is not None and key in authoritative
         and judge_item["transcript_grounded"] is False
     )
     if field["fabricated"]:
         # v1 确定判编造（gold 期望空而非空）：严重度由判定层补标，不可用时未定级
-        if judge_ok and judge_item is not None:
+        if judge_item is not None:
             severity = (
                 SEVERITY_MAJOR if judge_item["fabrication_severity"] == SEVERITY_MAJOR
                 else SEVERITY_MINOR
@@ -778,8 +954,17 @@ def _rules_doc() -> dict:
                 "matched_pairs 只列语义等价配对"
             ),
             "grounding": (
-                "transcript_grounded=初稿文本全部内容有转写依据（允许归纳改写）；"
-                "无依据内容即编造"
+                "transcript_grounded=true 当且仅当字段全部内容有转写依据（允许归纳改写）；"
+                "存在任何无依据内容——含「部分有依据+部分无依据」的混合内容——即 false；"
+                "severity 只评价编造（无依据内容），不评价信息缺漏（缺漏由档位反映）"
+            ),
+            "contradiction_handling": (
+                "单样本矛盾/失败只降级该样本（samples[].judge_degraded，档位沿 v1），"
+                "不拖垮整批；依据与严重度矛盾时附修正指令重判一次（temperature 0）；"
+                "重判后仍「grounded=true 且 severity≠none」→ 确定性归并取 grounded=false"
+                "（保留 severity，宁多报编造不漏报），样本计入 judge_status.merged_samples"
+                "并标记 judge_merged；grounded=false 且 severity=none 无安全归并方向，"
+                "重判仍失败则样本级降级。降级样本不写缓存（下次运行可重试）"
             ),
             "severities": {
                 SEVERITY_MAJOR: "可能改变诊断或处理（如虚构症状/体征/检查结果/药物）",
@@ -829,9 +1014,22 @@ def render_v2_markdown(payload: dict) -> str:
     halluc = summary["hallucination"]
     strict = summary["v1_strict"]
     impl_desc = source["impl"] + (f"，模型 {source['model']}" if source.get("model") else "")
+    robustness_notes = []
+    if status.get("degraded_sample_count"):
+        robustness_notes.append(
+            f"{status['degraded_sample_count']} 条样本判定失败仅降级该样本（沿 v1 档位，"
+            "明细见 scores-v2.json 的 judge_status.degraded_samples）"
+        )
+    if status.get("merged_sample_count"):
+        robustness_notes.append(
+            f"{status['merged_sample_count']} 条样本重判后仍矛盾，已按安全方向归并"
+            "（grounded=false、保留 severity）"
+        )
     judge_desc = (
         f"可用（模型 {status['model']}，prompt {status['prompt_version']}，"
-        f"判定 {status['judged_sample_count']} 条样本 / {status['judged_field_count']} 个字段）"
+        f"判定 {status['judged_sample_count']} 条样本 / {status['judged_field_count']} 个字段"
+        + (f"；{'；'.join(robustness_notes)}" if robustness_notes else "")
+        + ")"
         if status["available"]
         else f"不可用（{md_cell(status['reason'])}）——本报告语义口径退化为仅确定层，"
              "实体口径无值，v1 编造严重度未定级"
@@ -888,6 +1086,7 @@ def render_v2_markdown(payload: dict) -> str:
         "- 严重度：" + "；".join(
             f"{k}={v}" for k, v in payload["rules"]["judge"]["severities"].items()
         ),
+        "- 矛盾处置：" + payload["rules"]["judge"]["contradiction_handling"],
         "- " + payload["rules"]["null_discipline"],
         "- " + payload["rules"]["v1_strict"] + "（v1 明细见同目录 scores.json / scores.md）",
         "",
@@ -908,6 +1107,15 @@ def render_v2_markdown(payload: dict) -> str:
         "",
         "## 四、幻觉条目（v1 确定判编造 + 判定层判无转写依据）",
         "",
+    ]
+    if status.get("merged_sample_count"):
+        lines.append(
+            f"- 注：{status['merged_sample_count']} 条样本（{('、'.join(status['merged_samples']))}）"
+            "重判后仍依据/严重度矛盾，已按安全方向归并——grounded=false、保留 severity"
+            "（宁多报编造不漏报）。"
+        )
+        lines.append("")
+    lines += [
         "| 样本 | 病种 | 字段 | 来源 | 严重度 | 模型文本 | 依据/理由 |",
         "|---|---|---|---|---|---|---|",
     ]
@@ -999,6 +1207,16 @@ def main(argv: list[str] | None = None) -> None:
         f"v2 评分完成：判定层 {state}（模型 {status['model'] or '—'}，"
         f"prompt {JUDGE_PROMPT_VERSION}，判定 {status['judged_field_count']} 个字段）"
     )
+    if status.get("degraded_sample_count"):
+        print(
+            f"样本级降级：{status['degraded_sample_count']} 条样本（其余样本不受影响；"
+            "明细见 judge_status.degraded_samples，降级样本下次运行自动重试）"
+        )
+    if status.get("merged_sample_count"):
+        print(
+            f"矛盾归并：{status['merged_sample_count']} 条样本（安全方向 grounded=false、"
+            "保留 severity，宁多报编造不漏报）"
+        )
     print(
         f"语义口径：命中+部分率 {_pct(semantic['hit_partial_rate'])}"
         f"（{hit_partial}/{semantic['valid']}），命中率 {_pct(semantic['hit_rate'])}"

@@ -578,3 +578,190 @@ def test_cli_missing_run_json_exits_with_hint(tmp_path):
     with pytest.raises(SystemExit) as excinfo:
         semantic_main([str(tmp_path / "nope")])
     assert excinfo.value.code == 2
+
+
+# ---------- 切片 9：judge-v2 判定器健壮性（互斥规则 / 矛盾处置链 / 样本级隔离 /
+# ---------- 缓存版本隔离；#28/#29 A/B 暴露缺陷的回归） ----------
+
+
+def contradictory_j1_response() -> str:
+    """j1 的矛盾响应：diagnosis 混合接地（主体有依据+附加无依据）被误判为有依据。
+
+    即 #28 在 imcs21-dev-0010、#29 在 0007 复现的确定性自相矛盾形态：
+    transcript_grounded=true 且 fabrication_severity=minor。
+    """
+    fields = json.loads(j1_judge_response())["fields"]
+    dx = next(f for f in fields if f["field_key"] == "diagnosis")
+    dx["transcript_grounded"] = True
+    dx["fabrication_severity"] = "minor"
+    dx["rationale"] = "主体诊断有转写依据，附加诊断无依据"
+    return judge_content(fields)
+
+
+def test_judge_v2_rubric_states_grounded_severity_mutual_exclusion():
+    """judge-v2：互斥规则进 rubric——全内容有依据才 true、混合内容判 false、
+    severity 只评编造不评缺漏。"""
+    from evals.score_semantic import _judge_system_prompt
+
+    assert JUDGE_PROMPT_VERSION == "judge-v2"
+    system = _judge_system_prompt()
+    assert "当且仅当" in system
+    assert "混合" in system
+    assert "不评价信息缺漏" in system
+
+
+def test_contradiction_triggers_corrected_retry_then_recovers(tmp_path):
+    run_dir = build_run_dir(tmp_path, v2_products()[:1])
+    judge = make_judge(
+        contents=[contradictory_j1_response(), j1_judge_response()]
+    )
+    payload = score_run_semantic(run_dir, judge=judge)
+
+    # 矛盾 → 同一样本附修正指令重判一次（temperature 0 的第二次调用）
+    assert len(judge.transport.calls) == 2
+    first_user = judge.transport.calls[0]["messages"][1]["content"]
+    second_user = judge.transport.calls[1]["messages"][1]["content"]
+    assert "修正" not in first_user
+    assert "修正" in second_user
+    assert "diagnosis" in second_user  # 矛盾说明（字段级）进修正指令
+    assert "混合" in second_user       # 互斥规则复述进修正指令
+
+    status = payload["judge_status"]
+    assert status["available"] is True
+    assert status["merged_sample_count"] == 0 and status["degraded_sample_count"] == 0
+    # 干净重判结果被采纳（与无矛盾路径一致）
+    dx = field_of(payload, "j1", "diagnosis")
+    assert dx["judge"]["transcript_grounded"] is False
+    assert payload["summary"]["hallucination"]["major_count"] == 1
+
+
+def test_persistent_contradiction_merges_to_safe_direction(tmp_path):
+    run_dir = build_run_dir(tmp_path, v2_products()[:1])
+    judge = make_judge(
+        contents=[contradictory_j1_response(), contradictory_j1_response()]
+    )
+    payload = score_run_semantic(run_dir, judge=judge)
+
+    # 重判（带修正指令）后仍矛盾 → 安全方向确定性归并，不降级
+    assert len(judge.transport.calls) == 2
+    status = payload["judge_status"]
+    assert status["available"] is True
+    assert status["merged_sample_count"] == 1 and status["merged_samples"] == ["j1"]
+    assert status["degraded_sample_count"] == 0
+    j1 = next(s for s in payload["samples"] if s["sample_id"] == "j1")
+    assert j1["judge_merged"] is True and j1["judge_degraded"] is None
+
+    dx = field_of(payload, "j1", "diagnosis")
+    assert dx["judge"]["transcript_grounded"] is False      # 归并方向：取 false
+    assert dx["judge"]["fabrication_severity"] == "minor"   # severity 保留
+    # 归并后计入编造（宁多报编造不漏报），severity 沿用判定层标注
+    items = {
+        (row["sample_id"], row["field_key"]): row
+        for row in payload["summary"]["hallucination"]["items"]
+    }
+    assert items[("j1", "diagnosis")]["source"] == "judge-ungrounded"
+    assert items[("j1", "diagnosis")]["severity"] == "minor"
+
+    # 归并规则同源落盘（rules）与 md 报告注记
+    assert "归并" in payload["rules"]["judge"]["contradiction_handling"]
+    from evals.score_semantic import render_v2_markdown
+
+    assert "归并" in render_v2_markdown(payload)
+
+    # 归并结果入缓存：重跑零调用、载荷逐字节一致（含 merged 标记）
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    again = make_judge(contents=[])
+    payload2 = score_run_semantic(run_dir, judge=again)
+    assert again.transport.calls == []
+    assert json.dumps(payload2, ensure_ascii=False, sort_keys=True) == canonical
+
+
+def test_single_sample_failure_degrades_only_that_sample(tmp_path):
+    j4 = make_product(
+        "j4",
+        draft={
+            "chief_complaint": value("又吐又泻"),
+            "present_illness": value("腹泻3天伴发热"),
+            "diagnosis": value("小儿肺炎"),
+            "physical_examination": value("体温37.8℃"),
+            "past_history": None, "allergy_history": None,
+            "auxiliary_examination": None, "treatment_plan": None,
+        },
+        gold_report={
+            "主诉": "腹泻伴呕吐", "现病史": "腹泻三天，夜间加重，伴发热，精神可",
+            "既往史": None, "辅助检查": "暂无", "诊断": "急性支气管炎", "建议": None,
+        },
+    )
+    run_dir = build_run_dir(tmp_path, [j1 := v2_products()[0], j4])
+    bad = "不是 JSON"  # 结构不合法：重试一次仍失败 → 样本级降级
+    judge = make_judge(contents=[bad, bad, j1_judge_response()])
+    payload = score_run_semantic(run_dir, judge=judge)
+
+    # 单样本问题只降级该样本，绝不拖垮整批
+    status = payload["judge_status"]
+    assert status["available"] is True
+    assert status["judged_sample_count"] == 1
+    assert status["degraded_sample_count"] == 1
+    assert set(status["degraded_samples"]) == {"j1"}
+    j1s = next(s for s in payload["samples"] if s["sample_id"] == "j1")
+    assert j1s["judge_degraded"] and "不是合法 JSON" in j1s["judge_degraded"]
+    assert j1s["judge_merged"] is False
+    cc1 = field_of(payload, "j1", "chief_complaint")
+    assert cc1["verdict_source"] == "v1" and cc1["judge"] is None  # 档位沿 v1
+    cc4 = field_of(payload, "j4", "chief_complaint")
+    assert cc4["verdict_source"] == "judge" and cc4["verdict"] == "命中"
+    # 实体口径仍可用（来自成功样本 j4）
+    assert payload["summary"]["entity"] is not None
+
+    # 失败样本不写缓存（可重试）：重跑只重调 j1，此后零降级
+    retry = make_judge(contents=[j1_judge_response()])
+    payload3 = score_run_semantic(run_dir, judge=retry)
+    assert len(retry.transport.calls) == 1
+    assert payload3["judge_status"]["degraded_sample_count"] == 0
+    assert payload3["judge_status"]["judged_sample_count"] == 2
+
+
+def test_unmergeable_contradiction_degrades_sample_not_batch(tmp_path):
+    """grounded=false 且 severity=none 无安全归并方向：重判仍矛盾 → 样本级降级。"""
+    fields = json.loads(j1_judge_response())["fields"]
+    cc = next(f for f in fields if f["field_key"] == "chief_complaint")
+    cc["transcript_grounded"] = False
+    cc["fabrication_severity"] = "none"
+    bad = judge_content(fields)
+    run_dir = build_run_dir(tmp_path, v2_products()[:1])
+    judge = make_judge(contents=[bad, bad])
+    payload = score_run_semantic(run_dir, judge=judge)
+
+    assert len(judge.transport.calls) == 2
+    status = payload["judge_status"]
+    # 唯一待判定样本失败 → 整批无判定层数据，available=false（与传输全失败同语义；
+    # 多样本时的隔离语义见 test_single_sample_failure_degrades_only_that_sample）
+    assert status["available"] is False
+    assert status["degraded_sample_count"] == 1
+    cc1 = field_of(payload, "j1", "chief_complaint")
+    assert cc1["verdict_source"] == "v1" and cc1["judge"] is None
+
+
+def test_cache_version_isolation_preserves_old_version_entries(tmp_path):
+    run_dir = build_run_dir(tmp_path, v2_products()[:1])
+    cache = run_dir / "judge-v2-cache.json"
+    # 旧单版本格式缓存（judge-v1 及以前）：即使伪造 key 也不得复用，且保留不删
+    dump(cache, {
+        "prompt_version": "judge-v1",
+        "entries": {"j1": {"key": "legacy", "response": {"diagnosis": {}}}},
+    })
+    judge = make_judge(contents=[j1_judge_response()])
+    payload = score_run_semantic(run_dir, judge=judge)
+
+    assert len(judge.transport.calls) == 1  # 版本隔离：旧缓存不复用
+    assert payload["judge_status"]["available"] is True
+    data = json.loads(cache.read_text(encoding="utf-8"))
+    assert data["judge-v1"]["j1"]["key"] == "legacy"   # 旧版本条目保留
+    assert set(data[JUDGE_PROMPT_VERSION]) == {"j1"}   # 新条目按版本分区落盘
+
+    # 重跑：命中 judge-v2 分区缓存，零调用
+    again = make_judge(contents=[])
+    score_run_semantic(run_dir, judge=again)
+    assert again.transport.calls == []
+    data2 = json.loads(cache.read_text(encoding="utf-8"))
+    assert data2["judge-v1"]["j1"]["key"] == "legacy"  # 写回不动旧版本分区
