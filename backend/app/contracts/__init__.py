@@ -64,9 +64,23 @@ def load_ollama_format_schema() -> dict:
     return inline_schema_refs(load_draft_schema())
 
 
+def draft_validation_errors(payload: object) -> list[str]:
+    """列出初稿载荷的全部契约违规（无违规返回空列表）。
+
+    与 validate_draft_payload 同源（同一 schema、同一 validator），供评测
+    harness 逐条落盘契约校验明细；每条以字段路径为前缀，如
+    ``chief_complaint: '' should be non-empty``。
+    """
+    errors = sorted(
+        jsonschema.Draft202012Validator(load_draft_schema()).iter_errors(payload),
+        key=lambda e: list(e.path),
+    )
+    return [f"{list(err.path) or ['<root>']}: {err.message}" for err in errors]
+
+
 def validate_draft_payload(payload: object) -> None:
     """校验初稿序列化形态（Draft.to_payload() 的输出）符合契约，不符则抛错。"""
-    errors = sorted(jsonschema.Draft202012Validator(load_draft_schema()).iter_errors(payload), key=lambda e: list(e.path))
+    errors = draft_validation_errors(payload)
     if errors:
-        details = "；".join(f"{list(err.path) or ['<root>']}: {err.message}" for err in errors[:5])
+        details = "；".join(errors[:5])
         raise DraftContractError(f"初稿输出不符合契约：{details}")

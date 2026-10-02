@@ -10,7 +10,12 @@ from __future__ import annotations
 
 import pytest
 
-from app.contracts import DraftContractError, load_draft_schema, validate_draft_payload
+from app.contracts import (
+    DraftContractError,
+    draft_validation_errors,
+    load_draft_schema,
+    validate_draft_payload,
+)
 from app.extraction import DRAFT_FIELD_KEYS, Draft, TranscriptSegmentWithId
 from app.fake_extractor import FakeExtractor
 
@@ -93,3 +98,34 @@ def test_fake_extractor_all_fields_empty_for_unrelated_transcript():
 
     validate_draft_payload(draft.to_payload())
     assert all(draft.fields[key] is None for key in DRAFT_FIELD_KEYS)
+
+
+# ---------- 评测 harness 用的错误明细函数 ----------
+
+
+def test_draft_validation_errors_empty_for_valid_payload():
+    payload = {key: None for key in DRAFT_FIELD_KEYS}
+    payload["chief_complaint"] = {"text": "咳嗽1周", "anchor_segment_ids": [2]}
+
+    assert draft_validation_errors(payload) == []
+
+
+def test_draft_validation_errors_lists_every_violation_with_field_path():
+    # 缺 diagnosis、主诉字段值非法（oneOf 分支不合法，text/锚点两处问题合并为一条）
+    payload = {key: None for key in DRAFT_FIELD_KEYS if key != "diagnosis"}
+    payload["chief_complaint"] = {"text": "", "anchor_segment_ids": []}
+
+    errors = draft_validation_errors(payload)
+
+    assert len(errors) == 2
+    assert "diagnosis" in errors[0]
+    assert "chief_complaint" in errors[1]
+
+
+def test_draft_validation_errors_feeds_validate_draft_payload():
+    # validate_draft_payload 与明细函数同源：非空即抛错，消息取前五条拼接
+    payload = {key: None for key in DRAFT_FIELD_KEYS if key != "diagnosis"}
+
+    with pytest.raises(DraftContractError, match="diagnosis"):
+        validate_draft_payload(payload)
+    assert len(draft_validation_errors(payload)) == 1
