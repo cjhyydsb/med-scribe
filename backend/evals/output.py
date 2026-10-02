@@ -9,6 +9,7 @@ run.py 渲染为空串、score.py 渲染为「（null）」），收敛到本模
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 
@@ -17,6 +18,11 @@ def dump_json(path: Path, payload: dict) -> None:
     path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+
+
+def sanitize_tag(text: str) -> str:
+    """模型名等自由文本 → 文件名安全段：非 [0-9A-Za-z._-] 折叠为连字符（code review 收敛,run/think_ab 共用）。"""
+    return re.sub(r"[^0-9A-Za-z._-]+", "-", text).strip("-.")
 
 
 def md_cell(text: object) -> str:

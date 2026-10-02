@@ -52,7 +52,6 @@ import argparse
 import io
 import json
 import os
-import re
 import time
 import wave
 from dataclasses import dataclass
@@ -66,7 +65,7 @@ from app.contracts import draft_field_labels, draft_validation_errors
 from app.extraction import DRAFT_FIELD_KEYS, Extractor, TranscriptSegmentWithId
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL, build_extractor
 from evals.eval_app import create_eval_app
-from evals.output import dump_json, md_cell
+from evals.output import dump_json, md_cell, sanitize_tag
 
 #: 字段中文名：契约 schema description 的派生视图（ADR-0008 唯一源，
 #: 经 app.contracts.draft_field_labels 取，不手抄 pdf_export 的旧映射）。
@@ -502,8 +501,7 @@ def default_run_id(impl: str, model: str | None, now: datetime | None = None) ->
     """run 目录名：时间戳 + 实现标识；ollama 档追加净化后的模型名（T5 两批可区分）。"""
     timestamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
     if impl == "ollama" and model:
-        tag = re.sub(r"[^0-9A-Za-z._-]+", "-", model).strip("-.")
-        return f"{timestamp}-{tag}"
+        return f"{timestamp}-{sanitize_tag(model)}"
     return f"{timestamp}-{impl}"
 
 

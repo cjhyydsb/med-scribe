@@ -221,6 +221,15 @@ few-shot 要点：
 
 ---
 
+## 附：2026-10-02 本栈实测补充（#19）
+
+- **think=False + format=schema 在 Ollama 0.35.0 + qwen3:8b 上组合正常**（2/2:
+  grammar 约束保持,content 严格符合契约 schema,thinking 完全抑制,热态时延
+  降至约 1/2.7）。§4 引用的组合 bug 未在本栈显现——§4 实操建议的第 2 步
+  （加 think=False 再试）在本栈是安全选项。/no_think 软开关同样验证有效。
+- 失控样本 imcs21-dev-0010 在 serve 重启后跨 2 个进程 4/4 未复现失控（含两次
+  冷启动，冷启动生成跨进程完全一致）。详见 `docs/research/think-ab-2026-10-02.md`。
+
 ## 附：来源索引
 
 - Ollama 官方 Structured Outputs 文档（format=schema、curl/Python 完整示例、temperature 0、Cloud 不支持）：https://docs.ollama.com/capabilities/structured-outputs
