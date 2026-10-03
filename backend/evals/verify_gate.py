@@ -48,7 +48,9 @@ run 的 verify-gate.json 标记）可重做，异己目录拒绝覆盖。缓存�
   verify-gate.json       门控汇总：规则常量 / 核验器状态（JSON 键 judge_status，语义
                          见上「术语约定」）/ 计数 / 逐字段判定与理由
   verify-gate.md         人工过目：判定明细表与源 run fabrication_check（编造核对
-                         清单）同一组非空字段行对照 + 降 null 清单（误杀审计）
+                         清单）同一组非空字段行对照 + 降 null 清单（误杀审计）；
+                         渲染为数据声明，表格/空表哨兵/分节惯例单处定义在报告出口
+                         evals.output（票 #40，四渲染器同一缝）
   verifier-gate-cache.json  核验缓存（幂等载体）
 
 数据边界（ADR-0009）：核验 prompt 常量部分（rubric/字段口径/schema）零数据集原文；
@@ -76,7 +78,7 @@ from evals._judge_client import (
     field_text,
     run_pass,
 )
-from evals.output import dump_json, md_cell
+from evals.output import dump_json, md_bullets, md_section, md_table, md_title
 from evals.run_dir import (
     FIELD_LABELS,
     RunDir,
@@ -581,79 +583,67 @@ def _rules_doc() -> dict:
     }
 
 
-# ---- 人工过目表格（markdown） ----
+# ---- 人工过目表格（markdown）：数据声明，惯例经报告出口（evals.output，票 #40） ----
 
 
 def render_gate_markdown(payload: dict) -> str:
-    """门控报告：汇总 + 判定明细（与源 fabrication_check 同一组行对照）+ 降 null 清单。"""
+    """门控报告：汇总 + 判定明细（与源 fabrication_check 同一组行对照）+ 降 null 清单。
+
+    表格构造 / 空表哨兵（判定明细空表声明「（无非空字段）」文案）/ 分节空行
+    经报告出口单处定义；本函数只声明各节的行数据（既有 verify-gate.md 产物
+    逐字节不变，回归钉 test_eval_render_layer.py）。"""
     counts = payload["counts"]
     status = payload["judge_status"]
     dims = counts["nulled_by_dimension"]
-    lines: list[str] = [
-        f"# 逐字段核验门 — {payload['gated_run_id']}",
-        "",
-        f"- 源 run：`{payload['source_run_id']}`（{payload['source_dir']}）",
-        f"- 核验器：模型 {status['model']}（prompt {status['prompt_version']}，"
-        "think=false、temperature=0、JSON Schema 约束输出，核验器与抽取模型解耦）",
-        f"- 样本：共 {counts['sample_count']} 条，判定 {counts['judged_sample_count']} 条"
-        f"（{counts['nonempty_entry_count']} 个非空字段条目）",
-        "",
-        "## 一、门控汇总",
-        "",
-        "| 非空字段条目 | 保留 | 降 null | 锚点无支撑 | 归属错位 | 双重不通过 |",
-        "|---|---|---|---|---|---|",
-        f"| {counts['nonempty_entry_count']} | {counts['kept_count']} "
-        f"| {counts['nulled_count']} | {dims['anchor_unsupported_only']} "
-        f"| {dims['wrong_field_only']} | {dims['both']} |",
-        "",
-        "- 失置规则：" + payload["rules"]["pass_rule"],
-        "- " + payload["rules"]["prompt_padding"],
-        "",
-        "## 二、判定明细（与源 run fabrication_check 编造核对清单同一组非空字段行对照）",
-        "",
-        "本表行 = 源 run 逐样本 JSON 的 fabrication_check 行（非空字段 + 锚点分段原文，"
-        "人工判读用）；锚点分段原文与「医生判定（待复核）」列见源 run 的 report.md。门控"
-        "判定为自动判定，人工判读列保留推翻权。",
-        "",
-        "| 样本 | 字段 | 初稿文本 | 提取锚点 | 锚点支撑 | 字段归属 | 门控判定 | 处置 | 理由 |",
-        "|---|---|---|---|---|---|---|---|---|",
-    ]
-    for sample in payload["samples"]:
-        for row in sample["fields"]:
-            anchors = "".join(f"[{sid}]" for sid in row["anchor_segment_ids"]) or "（无）"
-            lines.append(
-                f"| {sample['sample_id']} | {row['field_label']} "
-                f"| {md_cell(row['model_text'])} | {anchors} "
-                f"| {'是' if row['anchor_supported'] else '否'} "
-                f"| {'是' if row['correct_field'] else '否'} | {row['verdict']} "
-                f"| {row['action']} | {md_cell(row['rationale'])} |"
-            )
-    if not any(sample["fields"] for sample in payload["samples"]):
-        lines.append("| （无非空字段） | | | | | | | | |")
-    lines += [
-        "",
-        "## 三、降 null 清单（误杀审计：原文保留于此）",
-        "",
-        "| 样本 | 字段 | 原文 | 锚点支撑 | 字段归属 | 理由 |",
-        "|---|---|---|---|---|---|",
+    judgment_rows = [
+        [sample["sample_id"], row["field_label"], row["model_text"],
+         "".join(f"[{sid}]" for sid in row["anchor_segment_ids"]) or "（无）",
+         "是" if row["anchor_supported"] else "否", "是" if row["correct_field"] else "否",
+         row["verdict"], row["action"], row["rationale"]]
+        for sample in payload["samples"] for row in sample["fields"]
     ]
     nulled_rows = [
-        (sample, row)
-        for sample in payload["samples"]
-        for row in sample["fields"]
+        [sample["sample_id"], row["field_label"], row["model_text"],
+         "是" if row["anchor_supported"] else "否", "是" if row["correct_field"] else "否",
+         row["rationale"]]
+        for sample in payload["samples"] for row in sample["fields"]
         if row["action"] == ACTION_NULLED
     ]
-    if nulled_rows:
-        for sample, row in nulled_rows:
-            lines.append(
-                f"| {sample['sample_id']} | {row['field_label']} "
-                f"| {md_cell(row['model_text'])} "
-                f"| {'是' if row['anchor_supported'] else '否'} "
-                f"| {'是' if row['correct_field'] else '否'} | {md_cell(row['rationale'])} |"
-            )
-    else:
-        lines.append("| （无） | | | | | |")
-    lines.append("")
+
+    lines = md_title(
+        f"逐字段核验门 — {payload['gated_run_id']}",
+        [
+            f"源 run：`{payload['source_run_id']}`（{payload['source_dir']}）",
+            f"核验器：模型 {status['model']}（prompt {status['prompt_version']}，"
+            "think=false、temperature=0、JSON Schema 约束输出，核验器与抽取模型解耦）",
+            f"样本：共 {counts['sample_count']} 条，判定 {counts['judged_sample_count']} 条"
+            f"（{counts['nonempty_entry_count']} 个非空字段条目）",
+        ],
+    )
+    lines += md_section(
+        "一、门控汇总",
+        md_table(["非空字段条目", "保留", "降 null", "锚点无支撑", "归属错位", "双重不通过"],
+                 [[counts["nonempty_entry_count"], counts["kept_count"], counts["nulled_count"],
+                   dims["anchor_unsupported_only"], dims["wrong_field_only"], dims["both"]]])
+        + ["", *md_bullets(["失置规则：" + payload["rules"]["pass_rule"],
+                            payload["rules"]["prompt_padding"]])],
+    )
+    lines += md_section(
+        "二、判定明细（与源 run fabrication_check 编造核对清单同一组非空字段行对照）",
+        [
+            "本表行 = 源 run 逐样本 JSON 的 fabrication_check 行（非空字段 + 锚点分段原文，"
+            "人工判读用）；锚点分段原文与「医生判定（待复核）」列见源 run 的 report.md。门控"
+            "判定为自动判定，人工判读列保留推翻权。",
+            "",
+            *md_table(["样本", "字段", "初稿文本", "提取锚点", "锚点支撑", "字段归属",
+                       "门控判定", "处置", "理由"], judgment_rows,
+                      empty_label="（无非空字段）"),
+        ],
+    )
+    lines += md_section(
+        "三、降 null 清单（误杀审计：原文保留于此）",
+        md_table(["样本", "字段", "原文", "锚点支撑", "字段归属", "理由"], nulled_rows),
+    )
     return "\n".join(lines)
 
 

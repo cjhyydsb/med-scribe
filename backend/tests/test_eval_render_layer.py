@@ -8,6 +8,9 @@
 门控字段全空）。纯收敛纪律：格式漂移先红这里——要改格式须同步改母版并说明。
 跑批编排器经写侧落盘的 report.md 整链母版另见 test_eval_run.py 的 #35 回归钉。
 
+切片 1：惯例单源结构守卫——四渲染器源码不再手抄表格惯例（``|---|`` 分隔行 /
+``f"| …"`` 行构造 / ``_pct`` 百分比函数 / 空表哨兵行字面量），表格、百分比、
+哨兵、分节惯例单处定义在 evals.output（报告出口）；改回手抄先红这里。
 """
 
 from __future__ import annotations
@@ -569,3 +572,33 @@ def test_verify_gate_md_empty_sentinel_byte_identical(tmp_path: Path):
     md = md.replace(str(tmp_path), "<tmp>")
     assert md == PIN_VERIFY_GATE_EMPTY_MD
     assert "| （无非空字段） | | | | | | | | |" in md
+
+
+# ---------- 切片 1：惯例单源结构守卫（改回手抄先红这里） ----------
+
+#: 四个报告渲染器所在模块（表格/百分比/哨兵/分节惯例的唯一源 = evals.output）。
+RENDERER_MODULES = ("run", "score", "score_semantic", "verify_gate")
+
+
+def test_renderers_declare_data_without_table_conventions():
+    """四渲染器源码不再手抄表格惯例：无 ``|---|`` 分隔行、无 ``f"| …"`` 行构造、
+    无自带 ``_pct`` 百分比、无手抄空表哨兵行字面量，表格一律经报告出口
+    （evals.output.md_table）声明。"""
+    for name in RENDERER_MODULES:
+        source = (BACKEND_EVALS / f"{name}.py").read_text(encoding="utf-8")
+        for literal in ('"|---|', "'|---|"):
+            assert literal not in source, f"{name}.py 手抄表头分隔行"
+        assert 'f"| ' not in source, f"{name}.py 手抄表格数据行（应经 md_table/md_row 声明）"
+        assert "def _pct" not in source, f"{name}.py 自带百分比函数（唯一源 evals.output.pct）"
+        for literal in ('"| （无）', "'| （无）", '"| （无非空字段）', "'| （无非空字段）"):
+            assert literal not in source, f"{name}.py 手抄空表哨兵行"
+        assert "md_table(" in source, f"{name}.py 表格未走报告出口"
+
+
+def test_percent_cells_single_sourced_from_output():
+    """百分比惯例单处：两评分 CLI 的百分比单元直接引 evals.output.pct
+    （此前 score.py 与 score_semantic.py 各抄一份逐字节相同的 ``_pct``）。"""
+    for name in ("score", "score_semantic"):
+        source = (BACKEND_EVALS / f"{name}.py").read_text(encoding="utf-8")
+        assert "_pct" not in source, f"{name}.py 仍有百分比平行拷贝"
+        assert "pct(" in source, f"{name}.py 未消费报告出口的百分比单元"

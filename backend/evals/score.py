@@ -44,7 +44,9 @@
 拆分与两口径共用的聚合骨架的唯一源——本模块判定与汇总消费该内核，不再自带实现；
 语义评分（evals.score_semantic）与检索样例构建（evals.fewshot）共用同一来源。
 留守本模块：字符重合度内核（贪心 LCS 切块与阈值）、第一口径判定规则、渲染与 CLI
-（CLI 为薄壳：装配内核判定 → 渲染 → 写产物，无独立业务逻辑）。
+（CLI 为薄壳：装配内核判定 → 渲染 → 写产物，无独立业务逻辑）。渲染为数据声明：
+表格/百分比/空表哨兵/分节惯例单处定义在报告出口 evals.output（票 #40，
+四渲染器同一缝），产物逐字节不变（回归钉 test_eval_render_layer.py）。
 
 幂等：score_run 是 run 目录既有文件的纯函数，产物不含时间戳，重复运行逐字节一致。
 """
@@ -79,7 +81,7 @@ from evals.gold import (
     per_field_stats,
     sample_totals,
 )
-from evals.output import dump_json, md_cell
+from evals.output import dump_json, md_bullets, md_cell, md_section, md_table, md_title, pct
 from evals.run_dir import FIELD_LABELS, RunDir
 
 # 金标语义与聚合骨架的唯一源在 evals.gold（票 #36）：GOLD_KEY_TO_FIELD /
@@ -452,133 +454,109 @@ def score_run(run_dir: Path | RunDir) -> dict:
     }
 
 
-# ---- 人工过目表格（markdown） ----
-
-
-def _pct(value: float | None) -> str:
-    return "—" if value is None else f"{value:.1%}"
+# ---- 人工过目表格（markdown）：数据声明，惯例经报告出口（evals.output，票 #40） ----
 
 
 def render_markdown(payload: dict) -> str:
-    """渲染人工过目表格：规则口径 + 汇总表 + 编造条目 + 逐样本明细（可人工改判）。"""
+    """渲染人工过目表格：规则口径 + 汇总表 + 编造条目 + 逐样本明细（可人工改判）。
+
+    表格构造 / 百分比单元 / 空表哨兵 / 分节空行经报告出口单处定义；本函数只
+    声明各节的行数据（既有 scores.md 产物逐字节不变，回归钉
+    test_eval_render_layer.py）。"""
     source = payload["source"]
     summary = payload["summary"]
     totals = summary["sample_totals"]
     overall = summary["overall"]
     impl_desc = source["impl"] + (f"，模型 {source['model']}" if source.get("model") else "")
 
-    lines: list[str] = [
-        f"# 字段级评分 — {payload['run_id']}",
-        "",
-        f"- 数据来源：run 目录 `{source['run_dir']}`（{source.get('created_at') or '-'}，"
-        f"抽取实现 {impl_desc}）",
-        f"- 样本：共 {totals['total']} 条，有效评分 {totals['scored']} 条，"
-        f"跳过 {totals['skipped']} 条",
-        f"- 全局：命中 {overall['counts'][VERDICT_HIT]} / 部分 "
-        f"{overall['counts'][VERDICT_PARTIAL]} / 错 {overall['counts'][VERDICT_MISS]} / "
-        f"不评 {overall['counts'][VERDICT_SKIP]}（有效评分 {overall['valid']} 项，"
-        f"命中率 {_pct(overall['hit_rate'])}，编造条目 {overall['fabrication_count']} 个）",
-        "- 机器可读产物：本目录 `scores.json`（逐字段判定/证据/汇总/规则常量同源）",
-        "",
-        "## 一、判定规则（口径）",
-        "",
-        f"- **通用（{('、'.join(GOLD_KEY_TO_FIELD))} → 对应初稿字段）**：gold 为空"
-        f"（缺键/null/空白/空表述「{'、'.join(sorted(EMPTY_GOLD_TEXTS - {''}))}」）→ 模型应 "
-        "null：null=命中，非空=错并计编造；gold 非空 → 模型 null=错（遗漏），双非空做文本比对",
-        f"- **文本比对三档**：归一化（{md_cell(rules_doc()['text_normalization'])}）后按"
-        f"贪心最长公共子串切重叠块（每块 ≥ {CHUNK_MIN_CHARS} 字）——覆盖度 ≥ "
-        f"{HIT_COVERAGE_MIN:.2f} 且精确度 ≥ {HIT_PRECISION_MIN:.2f} 为**命中**；"
-        f"覆盖度 ≥ {PARTIAL_COVERAGE_MIN:.2f} 为**部分**；否则为**错**。"
-        "覆盖度=gold 被覆盖占比（查全），精确度=模型被覆盖占比（查准，防照抄对话充数）",
-        "- **查体**：IMCS-21 gold 无查体字段 → 模型 null=命中；非 null=错并计编造条目",
-        "- **过敏史**（从 gold 既往史拆分）：含否认过敏表述 → 模型应 null；含肯定过敏表述 → "
-        "应非空且文本含过敏原（全部含=命中，部分含/仅提及过敏=部分，null=错）；无过敏表述或"
-        "既往史为空 → 不评",
-        "- **整样本跳过**：status ≠ draft_ready / draft 为 null / gold 整体缺失；"
-        "**不评**不计入命中率分母",
-        "- 自动判定是字符重合度口径，不含医学正确性——请以「人工改判」「待医生复核」两列"
-        "人工复核为准",
-        "",
-    ]
+    def _hit_of(stats: dict) -> str:
+        return f"{stats['counts'][VERDICT_HIT]}/{stats['valid']}" if stats["valid"] else "—"
 
-    # 二、每字段命中率汇总
-    lines += [
-        "## 二、每字段命中率汇总",
-        "",
-        "| 字段 | 命中 | 部分 | 错 | 不评 | 有效评分数 | 命中率 | 命中+部分率 | 编造条目 |",
-        "|---|---|---|---|---|---|---|---|---|",
+    per_field_rows = [
+        [s["label"], *[s["counts"][verdict] for verdict in VERDICTS], s["valid"],
+         pct(s["hit_rate"]), pct(s["hit_partial_rate"]), s["fabricated_count"]]
+        for s in summary["per_field"].values()
     ]
-    for stats in summary["per_field"].values():
-        counts = stats["counts"]
-        lines.append(
-            f"| {stats['label']} | {counts[VERDICT_HIT]} | {counts[VERDICT_PARTIAL]} "
-            f"| {counts[VERDICT_MISS]} | {counts[VERDICT_SKIP]} | {stats['valid']} "
-            f"| {_pct(stats['hit_rate'])} | {_pct(stats['hit_partial_rate'])} "
-            f"| {stats['fabricated_count']} |"
-        )
-    lines.append("")
-
-    # 三、病种维度汇总
-    lines += [
-        "## 三、病种维度汇总",
-        "",
-        f"| 病种 | 评分样本数 | {' | '.join(FIELD_LABELS[key] for key in DRAFT_FIELD_KEYS)} |",
-        f"|---|---|{'---|' * len(DRAFT_FIELD_KEYS)}",
+    disease_headers = ["病种", "评分样本数", *(FIELD_LABELS[key] for key in DRAFT_FIELD_KEYS)]
+    disease_rows = [
+        [d, g["scored_sample_count"], *(_hit_of(g["per_field"][key]) for key in DRAFT_FIELD_KEYS)]
+        for d, g in summary["per_disease"].items()
     ]
-    for disease, group in summary["per_disease"].items():
-        cells = []
-        for key in DRAFT_FIELD_KEYS:
-            stats = group["per_field"][key]
-            cells.append(f"{stats['counts'][VERDICT_HIT]}/{stats['valid']}" if stats["valid"] else "—")
-        lines.append(f"| {disease} | {group['scored_sample_count']} | {' | '.join(cells)} |")
-    lines += [
-        "",
-        "单元格 = 命中数/有效评分数（— 表示该字段在本病种无有效评分）。",
-        "",
+    fabrication_rows = [
+        [r["sample_id"], r["disease"], r["field_label"], r["model_text"], r["rule"]]
+        for r in summary["fabrications"]
     ]
-
-    # 四、编造条目汇总
-    lines += [
-        "## 四、编造条目汇总（gold 期望为空但模型非空）",
-        "",
-        "| 样本 | 病种 | 字段 | 模型文本 | 规则依据 |",
-        "|---|---|---|---|---|",
-    ]
-    if summary["fabrications"]:
-        for row in summary["fabrications"]:
-            lines.append(
-                f"| {row['sample_id']} | {row['disease']} | {row['field_label']} "
-                f"| {md_cell(row['model_text'])} | {md_cell(row['rule'])} |"
-            )
-    else:
-        lines.append("| （无） | | | | |")
-    lines.append("")
-
-    # 五、逐样本逐字段明细（人工过目表）
-    lines += [
-        "## 五、逐样本逐字段明细",
-        "",
-        "| 样本 | 病种 | 字段 | 自动判定 | 依据（规则·重叠内容） | gold 文本 | 模型文本 "
-        "| 人工改判（命中/部分/错） | 待医生复核（医学正确性） |",
-        "|---|---|---|---|---|---|---|---|---|",
-    ]
+    detail_rows: list[list[object]] = []
     for sample in payload["samples"]:
         if not sample["scored"]:
-            lines.append(
-                f"| {sample['sample_id']} | {sample['disease']} | （整样本） | "
-                f"{VERDICT_SKIP} | {md_cell(sample['skip_reason'])} | | | | |"
-            )
+            detail_rows.append([sample["sample_id"], sample["disease"], "（整样本）", VERDICT_SKIP,
+                                sample["skip_reason"], "", "", "", ""])
             continue
         for field in sample["fields"]:
             evidence = field["rule"]
             if field["overlap_chunks"]:
                 evidence += f"；重叠内容：{'、'.join(field['overlap_chunks'])}"
-            lines.append(
-                f"| {sample['sample_id']} | {sample['disease']} | {field['field_label']} "
-                f"| {field['verdict']} | {md_cell(evidence)} "
-                f"| {md_cell(field['gold_text'])} | {md_cell(field['model_text'])} | | |"
-            )
-    lines.append("")
+            detail_rows.append([sample["sample_id"], sample["disease"], field["field_label"],
+                                field["verdict"], evidence, field["gold_text"],
+                                field["model_text"], "", ""])
+
+    lines = md_title(
+        f"字段级评分 — {payload['run_id']}",
+        [
+            f"数据来源：run 目录 `{source['run_dir']}`（{source.get('created_at') or '-'}，"
+            f"抽取实现 {impl_desc}）",
+            f"样本：共 {totals['total']} 条，有效评分 {totals['scored']} 条，"
+            f"跳过 {totals['skipped']} 条",
+            f"全局：命中 {overall['counts'][VERDICT_HIT]} / 部分 "
+            f"{overall['counts'][VERDICT_PARTIAL]} / 错 {overall['counts'][VERDICT_MISS]} / "
+            f"不评 {overall['counts'][VERDICT_SKIP]}（有效评分 {overall['valid']} 项，"
+            f"命中率 {pct(overall['hit_rate'])}，编造条目 {overall['fabrication_count']} 个）",
+            "机器可读产物：本目录 `scores.json`（逐字段判定/证据/汇总/规则常量同源）",
+        ],
+    )
+    lines += md_section(
+        "一、判定规则（口径）",
+        md_bullets(
+            [
+                f"**通用（{('、'.join(GOLD_KEY_TO_FIELD))} → 对应初稿字段）**：gold 为空"
+                f"（缺键/null/空白/空表述「{'、'.join(sorted(EMPTY_GOLD_TEXTS - {''}))}」）→ 模型应 "
+                "null：null=命中，非空=错并计编造；gold 非空 → 模型 null=错（遗漏），双非空做文本比对",
+                f"**文本比对三档**：归一化（{md_cell(rules_doc()['text_normalization'])}）后按"
+                f"贪心最长公共子串切重叠块（每块 ≥ {CHUNK_MIN_CHARS} 字）——覆盖度 ≥ "
+                f"{HIT_COVERAGE_MIN:.2f} 且精确度 ≥ {HIT_PRECISION_MIN:.2f} 为**命中**；"
+                f"覆盖度 ≥ {PARTIAL_COVERAGE_MIN:.2f} 为**部分**；否则为**错**。"
+                "覆盖度=gold 被覆盖占比（查全），精确度=模型被覆盖占比（查准，防照抄对话充数）",
+                "**查体**：IMCS-21 gold 无查体字段 → 模型 null=命中；非 null=错并计编造条目",
+                "**过敏史**（从 gold 既往史拆分）：含否认过敏表述 → 模型应 null；含肯定过敏表述 → "
+                "应非空且文本含过敏原（全部含=命中，部分含/仅提及过敏=部分，null=错）；无过敏表述或"
+                "既往史为空 → 不评",
+                "**整样本跳过**：status ≠ draft_ready / draft 为 null / gold 整体缺失；"
+                "**不评**不计入命中率分母",
+                "自动判定是字符重合度口径，不含医学正确性——请以「人工改判」「待医生复核」两列"
+                "人工复核为准",
+            ]
+        ),
+    )
+    lines += md_section(
+        "二、每字段命中率汇总",
+        md_table(["字段", "命中", "部分", "错", "不评", "有效评分数", "命中率", "命中+部分率",
+                  "编造条目"], per_field_rows),
+    )
+    lines += md_section(
+        "三、病种维度汇总",
+        md_table(disease_headers, disease_rows)
+        + ["", "单元格 = 命中数/有效评分数（— 表示该字段在本病种无有效评分）。"],
+    )
+    lines += md_section(
+        "四、编造条目汇总（gold 期望为空但模型非空）",
+        md_table(["样本", "病种", "字段", "模型文本", "规则依据"], fabrication_rows),
+    )
+    lines += md_section(
+        "五、逐样本逐字段明细",
+        md_table(["样本", "病种", "字段", "自动判定", "依据（规则·重叠内容）", "gold 文本",
+                  "模型文本", "人工改判（命中/部分/错）", "待医生复核（医学正确性）"],
+                 detail_rows),
+    )
     return "\n".join(lines)
 
 

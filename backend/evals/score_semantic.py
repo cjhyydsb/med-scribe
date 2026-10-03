@@ -61,6 +61,10 @@ severity，宁多报编造不漏报），样本显式标记（judge_merged /
 judge_status.merged_samples），归并规则同源落盘 rules 并注记 md 报告。降级样本不写
 缓存（下次运行可重试判定层）。
 
+渲染层（render_v2_markdown）为数据声明：表格/百分比/空表哨兵/分节惯例单处定义
+在报告出口 evals.output（票 #40，四渲染器同一缝），产物逐字节不变（回归钉
+test_eval_render_layer.py）。
+
 数据边界（ADR-0009）：判定 prompt 的常量部分（rubric/schema）不含任何数据集原文；
 prompt 中引用的字段文本与转写内容是运行时数据。测试全用 mock 传输，不打真模型。
 """
@@ -101,7 +105,7 @@ from evals.gold import (
     per_field_stats,
     sample_totals,
 )
-from evals.output import dump_json, md_cell
+from evals.output import dump_json, md_bullets, md_cell, md_section, md_table, md_title, pct
 from evals.run_dir import FIELD_LABELS, RunDir
 from evals.score import score_run
 
@@ -834,15 +838,15 @@ def _rules_doc() -> dict:
     }
 
 
-# ---- 人工过目表格（markdown） ----
-
-
-def _pct(value: float | None) -> str:
-    return "—" if value is None else f"{value:.1%}"
+# ---- 人工过目表格（markdown）：数据声明，惯例经报告出口（evals.output，票 #40） ----
 
 
 def render_v2_markdown(payload: dict) -> str:
-    """v2 报告：headline 三口径并列 + 每字段语义汇总 + 幻觉条目 + 逐样本明细。"""
+    """v2 报告：headline 三口径并列 + 每字段语义汇总 + 幻觉条目 + 逐样本明细。
+
+    表格构造 / 百分比单元 / 空表哨兵 / 分节空行经报告出口单处定义；本函数只
+    声明各节的行数据（既有 scores-v2.md 产物逐字节不变，回归钉
+    test_eval_render_layer.py）。"""
     source = payload["source"]
     status = payload["judge_status"]
     summary = payload["summary"]
@@ -873,132 +877,121 @@ def render_v2_markdown(payload: dict) -> str:
              "实体口径无值，v1 编造严重度未定级"
     )
 
-    lines: list[str] = [
-        f"# 评分第二口径（v2）— {payload['run_id']}",
-        "",
-        f"- 数据来源：run 目录 `{source['run_dir']}`（{source.get('created_at') or '-'}，"
-        f"抽取实现 {impl_desc}）",
-        f"- 判定层：{judge_desc}；think=false、temperature=0、JSON Schema 约束输出",
-        f"- 样本：共 {totals['total']} 条，有效评分 {totals['scored']} 条，"
-        f"跳过 {totals['skipped']} 条；语义口径分母沿用 v1 有效评分（{semantic['valid']} 项）",
-        "",
-        "## 一、headline 指标（三类口径并列）",
-        "",
-        "| 口径 | 指标 | 数值 |",
-        "|---|---|---|",
-        f"| 语义（判定层 relaxed + v1 null 纪律） | 命中+部分率（准确率主口径） | "
-        f"{_pct(semantic['hit_partial_rate'])}（{semantic['counts'][VERDICT_HIT] + semantic['counts'][VERDICT_PARTIAL]}/{semantic['valid']}） |",
-        f"| 语义 | 命中率 | {_pct(semantic['hit_rate'])}（{semantic['counts'][VERDICT_HIT]}/{semantic['valid']}） |",
-        "| 实体（relaxed micro-F1，佐证） | micro-F1 | "
-        + (
-            f"{entity['f1']:.4f}（P {_pct(entity['precision'])} / R {_pct(entity['recall'])}，"
-            f"匹配 {entity['matched_pair_count']} 对 / gold {entity['gold_entity_count']} / "
-            f"初稿 {entity['model_entity_count']} 实体）"
-            if entity else "—（判定层不可用）"
-        )
-        + " |",
-        f"| 字符（v1 严格口径，引 scores.json） | 命中+部分率 / 命中率 | "
-        f"{_pct(strict['hit_partial_rate'])} / {_pct(strict['hit_rate'])}"
-        f"（有效 {strict['valid']}） |",
-        "",
-        f"- **幻觉率（per-entry）**：{_pct(halluc['rate'])}"
-        f"（{halluc['fabrication_count']}/{halluc['nonempty_entry_count']} 个模型非空字段条目；"
-        f"major {halluc['major_count']} 条 {_pct(halluc['major_rate'])}，"
-        f"minor {halluc['minor_count']} 条"
-        + (f"，未定级 {halluc['unrated_count']} 条" if halluc["unrated_count"] else "")
-        + "）",
-        f"- null 预测（独立评分类别）：null 正确 {summary['null_category']['correct_count']} 条、"
-        f"遗漏 {summary['null_category']['omission_count']} 条（不与文本比对字段混计）",
-        "- 口径注：**EMRModel F1 88.1% 为长度加权字段级 F1、字段内匹配规则未说明，"
-        "不可复现口径，不作为本评测量标**；null 预测为独立评分类别是本仓显式定义"
-        "（EMRModel 未定义 gold 空处理）。",
-        "- 幻觉率分母 = 模型非空字段条目总数；分子 = v1 确定判编造（gold 期望空而非空）"
-        "+ 判定层判「内容无转写依据」的双非空条目。",
-        "",
-        "## 二、判定规则（与 scores-v2.json 的 rules 节同源）",
-        "",
-        "- 判定层范围：" + payload["rules"]["judge"]["scope"],
-        "- 档位：" + "；".join(
-            f"{k}={v}" for k, v in payload["rules"]["judge"]["verdicts"].items()
-        ),
-        "- 严重度：" + "；".join(
-            f"{k}={v}" for k, v in payload["rules"]["judge"]["severities"].items()
-        ),
-        "- 矛盾处置：" + payload["rules"]["judge"]["contradiction_handling"],
-        "- " + payload["rules"]["null_discipline"],
-        "- " + payload["rules"]["v1_strict"] + "（v1 明细见同目录 scores.json / scores.md）",
-        "",
-        "## 三、每字段语义汇总",
-        "",
-        "| 字段 | 命中 | 部分 | 错 | 不评 | 有效评分数 | 命中率 | 命中+部分率 | 判定层档位数 |",
-        "|---|---|---|---|---|---|---|---|---|",
+    headline_rows = [
+        ["语义（判定层 relaxed + v1 null 纪律）", "命中+部分率（准确率主口径）",
+         f"{pct(semantic['hit_partial_rate'])}（{semantic['counts'][VERDICT_HIT] + semantic['counts'][VERDICT_PARTIAL]}/{semantic['valid']}）"],
+        ["语义", "命中率",
+         f"{pct(semantic['hit_rate'])}（{semantic['counts'][VERDICT_HIT]}/{semantic['valid']}）"],
+        ["实体（relaxed micro-F1，佐证）", "micro-F1",
+         f"{entity['f1']:.4f}（P {pct(entity['precision'])} / R {pct(entity['recall'])}，"
+         f"匹配 {entity['matched_pair_count']} 对 / gold {entity['gold_entity_count']} / "
+         f"初稿 {entity['model_entity_count']} 实体）" if entity else "—（判定层不可用）"],
+        ["字符（v1 严格口径，引 scores.json）", "命中+部分率 / 命中率",
+         f"{pct(strict['hit_partial_rate'])} / {pct(strict['hit_rate'])}（有效 {strict['valid']}）"],
     ]
-    for stats in summary["per_field"].values():
-        counts = stats["counts"]
-        lines.append(
-            f"| {stats['label']} | {counts[VERDICT_HIT]} | {counts[VERDICT_PARTIAL]} "
-            f"| {counts[VERDICT_MISS]} | {counts[VERDICT_SKIP]} | {stats['valid']} "
-            f"| {_pct(stats['hit_rate'])} | {_pct(stats['hit_partial_rate'])} "
-            f"| {stats['judge_verdict_count']} |"
-        )
-    lines += [
-        "",
-        "## 四、幻觉条目（v1 确定判编造 + 判定层判无转写依据）",
-        "",
+    per_field_rows = [
+        [s["label"], *[s["counts"][verdict] for verdict in VERDICTS], s["valid"],
+         pct(s["hit_rate"]), pct(s["hit_partial_rate"]), s["judge_verdict_count"]]
+        for s in summary["per_field"].values()
     ]
-    if status.get("merged_sample_count"):
-        lines.append(
-            f"- 注：{status['merged_sample_count']} 条样本（{('、'.join(status['merged_samples']))}）"
-            "重判后仍依据/严重度矛盾，已按安全方向归并——grounded=false、保留 severity"
-            "（宁多报编造不漏报）。"
-        )
-        lines.append("")
-    lines += [
-        "| 样本 | 病种 | 字段 | 来源 | 严重度 | 模型文本 | 依据/理由 |",
-        "|---|---|---|---|---|---|---|",
+    halluc_rows = [
+        [r["sample_id"], r["disease"], r["field_label"], r["source"],
+         r["severity"] if r["severity"] is not None else "未定级",
+         r["model_text"], r["evidence"]]
+        for r in halluc["items"]
     ]
-    if halluc["items"]:
-        for row in halluc["items"]:
-            severity = row["severity"] if row["severity"] is not None else "未定级"
-            lines.append(
-                f"| {row['sample_id']} | {row['disease']} | {row['field_label']} "
-                f"| {row['source']} | {severity} | {md_cell(row['model_text'])} "
-                f"| {md_cell(row['evidence'])} |"
-            )
-    else:
-        lines.append("| （无） | | | | | | |")
-    lines += [
-        "",
-        "## 五、逐样本逐字段明细",
-        "",
-        "| 样本 | 病种 | 字段 | v1 判定 | 语义判定 | 判定来源 | 依据（判定理由 / v1 规则） "
-        "| gold 文本 | 模型文本 | 人工改判（命中/部分/错） |",
-        "|---|---|---|---|---|---|---|---|---|---|",
-    ]
+    merged_notes = (
+        [*md_bullets([f"注：{status['merged_sample_count']} 条样本"
+                      f"（{('、'.join(status['merged_samples']))}）重判后仍依据/严重度矛盾，"
+                      "已按安全方向归并——grounded=false、保留 severity（宁多报编造不漏报）。"]),
+         ""]
+        if status.get("merged_sample_count") else []
+    )
+    detail_rows: list[list[object]] = []
     for sample in payload["samples"]:
         if not sample["scored"]:
-            lines.append(
-                f"| {sample['sample_id']} | {sample['disease']} | （整样本） | "
-                f"{VERDICT_SKIP} | {VERDICT_SKIP} | v1 | {md_cell(sample['skip_reason'])} "
-                "| | | |"
-            )
+            detail_rows.append([sample["sample_id"], sample["disease"], "（整样本）", VERDICT_SKIP,
+                                VERDICT_SKIP, "v1", sample["skip_reason"], "", "", ""])
             continue
         for field in sample["fields"]:
-            evidence = (
-                field["judge"]["rationale"] if field["judge"] else field["v1_rule"]
-            )
+            evidence = field["judge"]["rationale"] if field["judge"] else field["v1_rule"]
             if field["judge"] and field["judge"]["matched_pairs"]:
-                pairs = "、".join(
-                    f"{p['gold']}↔{p['model']}" for p in field["judge"]["matched_pairs"]
-                )
+                pairs = "、".join(f"{p['gold']}↔{p['model']}" for p in field["judge"]["matched_pairs"])
                 evidence += f"；匹配对：{pairs}"
-            lines.append(
-                f"| {sample['sample_id']} | {sample['disease']} | {field['field_label']} "
-                f"| {field['v1_verdict']} | {field['verdict']} | {field['verdict_source']} "
-                f"| {md_cell(evidence)} | {md_cell(field['gold_text'])} "
-                f"| {md_cell(field['model_text'])} | |"
-            )
-    lines.append("")
+            detail_rows.append([sample["sample_id"], sample["disease"], field["field_label"],
+                                field["v1_verdict"], field["verdict"], field["verdict_source"],
+                                evidence, field["gold_text"], field["model_text"], ""])
+
+    lines = md_title(
+        f"评分第二口径（v2）— {payload['run_id']}",
+        [
+            f"数据来源：run 目录 `{source['run_dir']}`（{source.get('created_at') or '-'}，"
+            f"抽取实现 {impl_desc}）",
+            f"判定层：{judge_desc}；think=false、temperature=0、JSON Schema 约束输出",
+            f"样本：共 {totals['total']} 条，有效评分 {totals['scored']} 条，"
+            f"跳过 {totals['skipped']} 条；语义口径分母沿用 v1 有效评分（{semantic['valid']} 项）",
+        ],
+    )
+    lines += md_section(
+        "一、headline 指标（三类口径并列）",
+        md_table(["口径", "指标", "数值"], headline_rows)
+        + [
+            "",
+            *md_bullets(
+                [
+                    f"**幻觉率（per-entry）**：{pct(halluc['rate'])}"
+                    f"（{halluc['fabrication_count']}/{halluc['nonempty_entry_count']} 个模型非空"
+                    f"字段条目；major {halluc['major_count']} 条 {pct(halluc['major_rate'])}，"
+                    f"minor {halluc['minor_count']} 条"
+                    + (f"，未定级 {halluc['unrated_count']} 条" if halluc["unrated_count"] else "")
+                    + "）",
+                    f"null 预测（独立评分类别）：null 正确 "
+                    f"{summary['null_category']['correct_count']} 条、"
+                    f"遗漏 {summary['null_category']['omission_count']} 条"
+                    "（不与文本比对字段混计）",
+                    "口径注：**EMRModel F1 88.1% 为长度加权字段级 F1、字段内匹配规则未说明，"
+                    "不可复现口径，不作为本评测量标**；null 预测为独立评分类别是本仓显式定义"
+                    "（EMRModel 未定义 gold 空处理）。",
+                    "幻觉率分母 = 模型非空字段条目总数；分子 = v1 确定判编造（gold 期望空而非空）"
+                    "+ 判定层判「内容无转写依据」的双非空条目。",
+                ]
+            ),
+        ],
+    )
+    lines += md_section(
+        "二、判定规则（与 scores-v2.json 的 rules 节同源）",
+        md_bullets(
+            [
+                "判定层范围：" + payload["rules"]["judge"]["scope"],
+                "档位：" + "；".join(
+                    f"{k}={v}" for k, v in payload["rules"]["judge"]["verdicts"].items()
+                ),
+                "严重度：" + "；".join(
+                    f"{k}={v}" for k, v in payload["rules"]["judge"]["severities"].items()
+                ),
+                "矛盾处置：" + payload["rules"]["judge"]["contradiction_handling"],
+                payload["rules"]["null_discipline"],
+                payload["rules"]["v1_strict"] + "（v1 明细见同目录 scores.json / scores.md）",
+            ]
+        ),
+    )
+    lines += md_section(
+        "三、每字段语义汇总",
+        md_table(["字段", "命中", "部分", "错", "不评", "有效评分数", "命中率",
+                  "命中+部分率", "判定层档位数"], per_field_rows),
+    )
+    lines += md_section(
+        "四、幻觉条目（v1 确定判编造 + 判定层判无转写依据）",
+        [*merged_notes,
+         *md_table(["样本", "病种", "字段", "来源", "严重度", "模型文本", "依据/理由"],
+                   halluc_rows)],
+    )
+    lines += md_section(
+        "五、逐样本逐字段明细",
+        md_table(["样本", "病种", "字段", "v1 判定", "语义判定", "判定来源",
+                  "依据（判定理由 / v1 规则）", "gold 文本", "模型文本",
+                  "人工改判（命中/部分/错）"], detail_rows),
+    )
     return "\n".join(lines)
 
 
@@ -1056,16 +1049,16 @@ def main(argv: list[str] | None = None) -> None:
             "保留 severity，宁多报编造不漏报）"
         )
     print(
-        f"语义口径：命中+部分率 {_pct(semantic['hit_partial_rate'])}"
-        f"（{hit_partial}/{semantic['valid']}），命中率 {_pct(semantic['hit_rate'])}"
+        f"语义口径：命中+部分率 {pct(semantic['hit_partial_rate'])}"
+        f"（{hit_partial}/{semantic['valid']}），命中率 {pct(semantic['hit_rate'])}"
     )
     print(
-        f"幻觉率：{_pct(halluc['rate'])}（{halluc['fabrication_count']}/"
+        f"幻觉率：{pct(halluc['rate'])}（{halluc['fabrication_count']}/"
         f"{halluc['nonempty_entry_count']} 个非空字段条目，major {halluc['major_count']} 条）；"
         f"实体 micro-F1 {entity_line}"
     )
     print(
-        f"v1 字符口径：命中 {_pct(strict['hit_rate'])}、命中+部分 {_pct(strict['hit_partial_rate'])}"
+        f"v1 字符口径：命中 {pct(strict['hit_rate'])}、命中+部分 {pct(strict['hit_partial_rate'])}"
         "（与 scores.json 同源）"
     )
     print(f"产物：{args.run_dir / 'scores-v2.json'} 与 {args.run_dir / 'scores-v2.md'}")
