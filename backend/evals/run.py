@@ -12,6 +12,9 @@
 编造核对清单（非空字段文本与其锚点分段原文并排）落盘。首条样本继续走产品
 编辑定稿链路：PUT 编辑工作副本 → finalize → GET export.pdf 存入 run 目录。
 
+报告渲染（render_report）为数据声明：表格构造 / 空表哨兵 / 分节空行惯例
+单处定义在报告出口 evals.output（票 #40，四渲染器同一缝）。
+
 产物目录（gitignored 的 data/runs/<run_id>/）：
   report.md          报告骨架：契约校验汇总表、编造核对清单表（待医生复核列）、
                      think/format 结论占位、35B/8B 对照占位、耗时统计
@@ -75,7 +78,7 @@ from app.db import PIPELINE_TERMINAL_STATUSES
 from app.extraction import DRAFT_FIELD_KEYS, Extractor, TranscriptSegmentWithId
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL, build_extractor
 from evals.eval_app import create_eval_app
-from evals.output import md_cell, sanitize_tag
+from evals.output import md_bullets, md_section, md_table, md_title, sanitize_tag
 from evals.polling import poll_consultation_status
 from evals.run_dir import (
     FIELD_LABELS,
@@ -313,7 +316,8 @@ def _check_cell(ok: bool | None) -> str:
 
 
 def render_report(manifest: dict | RunDir, products: list[dict] | None = None) -> str:
-    """渲染报告骨架 markdown（中文）。
+    """渲染报告骨架 markdown（中文）——数据声明：表格构造 / 空行分节 / 单元格
+    规整惯例经报告出口（evals.output，票 #40），本函数只声明各节的行数据。
 
     读侧经 RunDir（四读方同一缝，票 #33）：传已打开的 RunDir 时按其清单与
     产物渲染；跑批进行中（写侧未落盘完成）传内存清单与产物——两种入参渲染
@@ -326,20 +330,17 @@ def render_report(manifest: dict | RunDir, products: list[dict] | None = None) -
     if isinstance(manifest, RunDir):
         rundir = manifest
         manifest, products = rundir.manifest, rundir.products
-    lines: list[str] = []
     impl_desc = manifest["impl"]
     if manifest.get("model"):
         impl_desc += f"（模型 {manifest['model']}，Ollama 地址 {manifest.get('base_url') or '-'}）"
     else:
         impl_desc += "（无模型，确定性假件）"
-    lines += [
-        f"# 评测报告（骨架）— {manifest['run_id']}",
-        "",
-        f"- 运行时间：{manifest['created_at']}",
-        f"- 抽取实现：{impl_desc}",
-        f"- 样本：{manifest['sample_count']} 条（剧本目录 {manifest.get('scripts_dir') or '-'}，"
+    meta = [
+        f"运行时间：{manifest['created_at']}",
+        f"抽取实现：{impl_desc}",
+        f"样本：{manifest['sample_count']} 条（剧本目录 {manifest.get('scripts_dir') or '-'}，"
         f"gold 目录 {manifest.get('gold_dir') or '-'}）",
-        "- 逐样本产物：本目录 `<sample_id>.json`（格式说明见 evals/run.py 模块 docstring，"
+        "逐样本产物：本目录 `<sample_id>.json`（格式说明见 evals/run.py 模块 docstring，"
         "是 T4 离线重算评分的输入）",
     ]
     pdf_samples = [
@@ -347,106 +348,96 @@ def render_report(manifest: dict | RunDir, products: list[dict] | None = None) -
     ]
     if pdf_samples:
         walk = pdf_samples[0]["first_sample_walk"]
-        lines.append(
-            f"- 首样本定稿导出：`{walk['pdf_file']}`"
+        meta.append(
+            f"首样本定稿导出：`{walk['pdf_file']}`"
             f"（编辑字段 {walk.get('edited_field_label') or walk['edited_field_key']} → 定稿 → 导出）"
         )
-    lines.append("")
 
-    # 一、契约校验汇总
-    lines += [
-        "## 一、契约校验汇总",
-        "",
-        "| 样本 | 状态 | schema | 锚点 | null 语义 | 非空字段 | 结论 |",
-        "|---|---|---|---|---|---|---|",
-    ]
+    contract_rows: list[list[object]] = []
     for product in products:
-        contract = product["contract"]
-        stats = product["anchor_stats"] or {}
+        contract, stats = product["contract"], product["anchor_stats"] or {}
         if contract is None:
-            verdict = f"失败：{md_cell(product['error'])}"
-            nonempty = "—"
-            schema_ok = anchor_ok = null_ok = None
+            nonempty, verdict = "—", f"失败：{product['error']}"
+            cells = ["—", "—", "—"]
         else:
-            schema_ok = contract["schema"]["ok"]
-            anchor_ok = contract["anchors"]["ok"]
-            null_ok = contract["null_semantics"]["ok"]
-            verdict = "通过" if contract["valid"] else "不通过"
             nonempty = f"{stats.get('nonempty_field_count', '—')}/8"
-        lines.append(
-            f"| {product['sample_id']} | {product['status']} "
-            f"| {_check_cell(schema_ok)} | {_check_cell(anchor_ok)} | {_check_cell(null_ok)} "
-            f"| {nonempty} | {verdict} |"
-        )
-    lines += [
-        "",
-        "判读口径：schema=初稿符合 contracts/draft.schema.json；锚点=锚点均指向真实转写"
-        "分段；null 语义=8 键恒在、对话未提及的字段为 null（ADR-0004 禁止编造）。",
-        "",
-    ]
+            verdict = "通过" if contract["valid"] else "不通过"
+            cells = [_check_cell(contract[k]["ok"]) for k in ("schema", "anchors", "null_semantics")]
+        contract_rows.append([product["sample_id"], product["status"], *cells, nonempty, verdict])
 
-    # 二、编造核对清单（供人工判读）
-    lines += [
-        "## 二、编造核对清单（供人工判读）",
-        "",
-        "非空字段文本与其锚点分段原文并排。锚点即依据定位，本表不做自动语义判定；"
-        "请医生在「医生判定」列逐行填写：**有依据 / 无依据**。",
-        "",
-        "| 样本 | 字段 | 字段文本 | 依据（锚点分段原文） | 医生判定（待复核） |",
-        "|---|---|---|---|---|",
-    ]
-    for product in products:
-        for row in product["fabrication_check"]:
-            anchors = "<br>".join(
-                f"[{seg['segment_id']}] {seg['speaker']}：{md_cell(seg['text'])}"
+    fabrication_rows = [
+        [
+            product["sample_id"],
+            row["field_label"],
+            row["text"],
+            "<br>".join(
+                f"[{seg['segment_id']}] {seg['speaker']}：{seg['text']}"
                 for seg in row["anchor_segments"]
-            )
-            lines.append(
-                f"| {product['sample_id']} | {row['field_label']} | {md_cell(row['text'])} "
-                f"| {anchors} | （待复核） |"
-            )
-    lines.append("")
-
-    # 三、think/format 结论（占位）
-    lines += [
-        "## 三、think/format 结论（占位）",
-        "",
-        "- think 模式结论：（待填：真机评测后按 backend/app/ollama_extractor.py 冒烟记录补结论）",
-        "- format（结构化输出）结论：（待填：契约 schema 作为 format 的可行性与稳定性）",
-        "",
+            ),
+            "（待复核）",
+        ]
+        for product in products
+        for row in product["fabrication_check"]
+    ]
+    timing_rows = [
+        [product["sample_id"],
+         product["durations_ms"].get("upload_to_draft_ready"),
+         product["durations_ms"].get("extractor_call")]
+        for product in products
     ]
 
-    # 四、35B / 8B 对照（占位）
-    lines += [
-        "## 四、35B / 8B 对照（占位）",
-        "",
-        "T5 用 `--model` 分别以 35B 档 / 8B 档各跑一批后填写；"
-        "数据来源为两个 run 目录的逐样本 JSON（run.json 的 impl/model 字段分组）。",
-        "",
-        "| 指标 | 35B 档 | 8B 档 |",
-        "|---|---|---|",
-        "| 契约通过率 | 待填 | 待填 |",
-        "| 抽取调用耗时均值（ms） | 待填 | 待填 |",
-        "| 锚点剔除数（编造锚点） | 待填 | 待填 |",
-        "| 编造核对清单无依据行数 | 待填 | 待填 |",
-        "",
-    ]
-
-    # 五、耗时统计（本批）
-    lines += [
-        "## 五、耗时统计（本批）",
-        "",
-        "| 样本 | 上传→初稿就绪 (ms) | 抽取调用 (ms) |",
-        "|---|---|---|",
-    ]
-    for product in products:
-        durations = product["durations_ms"]
-        lines.append(
-            f"| {product['sample_id']} "
-            f"| {md_cell(durations.get('upload_to_draft_ready'))} "
-            f"| {md_cell(durations.get('extractor_call'))} |"
-        )
-    lines.append("")
+    lines = md_title(f"评测报告（骨架）— {manifest['run_id']}", meta)
+    lines += md_section(
+        "一、契约校验汇总",
+        md_table(["样本", "状态", "schema", "锚点", "null 语义", "非空字段", "结论"], contract_rows)
+        + [
+            "",
+            "判读口径：schema=初稿符合 contracts/draft.schema.json；锚点=锚点均指向真实转写"
+            "分段；null 语义=8 键恒在、对话未提及的字段为 null（ADR-0004 禁止编造）。",
+        ],
+    )
+    lines += md_section(
+        "二、编造核对清单（供人工判读）",
+        [
+            "非空字段文本与其锚点分段原文并排。锚点即依据定位，本表不做自动语义判定；"
+            "请医生在「医生判定」列逐行填写：**有依据 / 无依据**。",
+            "",
+            *md_table(
+                ["样本", "字段", "字段文本", "依据（锚点分段原文）", "医生判定（待复核）"],
+                fabrication_rows,
+            ),
+        ],
+    )
+    lines += md_section(
+        "三、think/format 结论（占位）",
+        md_bullets(
+            [
+                "think 模式结论：（待填：真机评测后按 backend/app/ollama_extractor.py 冒烟记录补结论）",
+                "format（结构化输出）结论：（待填：契约 schema 作为 format 的可行性与稳定性）",
+            ]
+        ),
+    )
+    lines += md_section(
+        "四、35B / 8B 对照（占位）",
+        [
+            "T5 用 `--model` 分别以 35B 档 / 8B 档各跑一批后填写；"
+            "数据来源为两个 run 目录的逐样本 JSON（run.json 的 impl/model 字段分组）。",
+            "",
+            *md_table(
+                ["指标", "35B 档", "8B 档"],
+                [
+                    ["契约通过率", "待填", "待填"],
+                    ["抽取调用耗时均值（ms）", "待填", "待填"],
+                    ["锚点剔除数（编造锚点）", "待填", "待填"],
+                    ["编造核对清单无依据行数", "待填", "待填"],
+                ],
+            ),
+        ],
+    )
+    lines += md_section(
+        "五、耗时统计（本批）",
+        md_table(["样本", "上传→初稿就绪 (ms)", "抽取调用 (ms)"], timing_rows),
+    )
     return "\n".join(lines)
 
 
