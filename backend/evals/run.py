@@ -66,15 +66,14 @@ from typing import Protocol
 from fastapi.testclient import TestClient
 
 from app.config import AppConfig
-from app.contracts import draft_field_labels, draft_validation_errors
 from app.extraction import DRAFT_FIELD_KEYS, Extractor, TranscriptSegmentWithId
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL, build_extractor
 from evals.eval_app import create_eval_app
 from evals.output import dump_json, md_cell, sanitize_tag
-
-#: 字段中文名：契约 schema description 的派生视图（ADR-0008 唯一源，
-#: 经 app.contracts.draft_field_labels 取，不手抄 pdf_export 的旧映射）。
-FIELD_LABELS = draft_field_labels()
+from evals.run_dir import FIELD_LABELS, build_fabrication_check, check_contract
+# 产物读侧与派生视图的唯一源在 evals.run_dir（票 #33）：FIELD_LABELS /
+# check_contract / build_fabrication_check 经此重导出，历史 import 路径
+# （from evals.run import ...）继续可用；读方（评分/核验门/报告渲染）应直取 run_dir。
 
 #: 终态集合：draft_ready（初稿就绪）或 failed（转写/抽取任一环节失败）。
 _TERMINAL_STATUSES = frozenset({"draft_ready", "failed"})
@@ -144,64 +143,6 @@ def _counter_snapshot(extractor: object) -> dict[str, int] | None:
         "extractor_dropped_anchor_field_count": int(getattr(extractor, "dropped_anchor_field_count")),
         "extractor_removed_anchor_id_count": int(getattr(extractor, "removed_anchor_id_count")),
     }
-
-
-def check_contract(draft_payload: dict, segments: list[dict]) -> dict:
-    """契约校验明细：schema（draft.schema.json）/ 锚点真实性 / null 语义三项。"""
-    schema_errors = draft_validation_errors(draft_payload)
-
-    known_ids = {seg["id"] for seg in segments}
-    anchor_errors: list[str] = []
-    for key, value in draft_payload.items():
-        if value is None:
-            continue
-        missing = [sid for sid in value["anchor_segment_ids"] if sid not in known_ids]
-        if missing:
-            anchor_errors.append(f"{key}: 锚点指向不存在的转写分段 {sorted(missing)}")
-
-    null_errors: list[str] = []
-    if set(draft_payload) != set(DRAFT_FIELD_KEYS):
-        null_errors.append(
-            f"字段键不完整（应恒为 8 键）：{sorted(set(DRAFT_FIELD_KEYS) ^ set(draft_payload))}"
-        )
-    else:
-        for key, value in draft_payload.items():
-            if value is not None and (not value.get("text") or not value.get("anchor_segment_ids")):
-                null_errors.append(f"{key}: 非空字段必须带非空 text 与至少一个锚点")
-
-    return {
-        "schema": {"ok": not schema_errors, "errors": schema_errors},
-        "anchors": {"ok": not anchor_errors, "errors": anchor_errors},
-        "null_semantics": {"ok": not null_errors, "errors": null_errors},
-        "valid": not (schema_errors or anchor_errors or null_errors),
-    }
-
-
-def build_fabrication_check(draft_payload: dict, segments: list[dict]) -> list[dict]:
-    """编造核对清单：每个非空字段与其锚点分段原文并排（供人工判读，无自动判定）。"""
-    by_id = {seg["id"]: seg for seg in segments}
-    rows: list[dict] = []
-    for key in DRAFT_FIELD_KEYS:
-        value = draft_payload.get(key)
-        if value is None:
-            continue
-        rows.append(
-            {
-                "field_key": key,
-                "field_label": FIELD_LABELS[key],
-                "text": value["text"],
-                "anchor_segments": [
-                    {
-                        "segment_id": sid,
-                        "speaker": by_id[sid]["speaker"],
-                        "text": by_id[sid]["text"],
-                    }
-                    for sid in value["anchor_segment_ids"]
-                    if sid in by_id
-                ],
-            }
-        )
-    return rows
 
 
 def _poll_terminal(
