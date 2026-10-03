@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -540,4 +541,367 @@ def test_run_sample_with_mock_ollama_extractor_cleans_and_counts_anchors(tmp_pat
     assert product["anchor_stats"]["extractor_removed_anchor_id_count"] == 1
     assert product["anchor_stats"]["extractor_dropped_anchor_field_count"] == 0
     assert product["durations_ms"]["extractor_call"] >= 0
+
+
+
+# ---------- #35 落盘格式冻结：写侧收敛后跑批产物与重构前母版逐字节一致（回归钉） ----------
+
+
+def _normalize_run_artifact(payload):
+    """归一动态叶子（时间戳/耗时/问诊ID/PDF字节数）后的深拷贝。
+
+    其余键集、键序、嵌套与取值原样保留——归一只针对每次跑批必然不同的值；
+    归一后的 dump_json 序列化与冻结母版逐字节对比（#35 纯收敛纪律：
+    同一输入跑批，重构前后落盘字节一致）。
+    """
+    if isinstance(payload, dict):
+        out = {}
+        for key, value in payload.items():
+            if key == "durations_ms" and isinstance(value, dict):
+                out[key] = {k: "<ms>" for k in value}
+            elif key == "consultation_id":
+                out[key] = "<cid>"
+            elif key == "pdf_size_bytes":
+                out[key] = "<pdf-bytes>"
+            elif key == "created_at" and isinstance(value, str):
+                out[key] = "<ts>"
+            else:
+                out[key] = _normalize_run_artifact(value)
+        return out
+    if isinstance(payload, list):
+        return [_normalize_run_artifact(item) for item in payload]
+    return payload
+
+
+def _canonical_json(payload: dict) -> str:
+    """evals.output.dump_json 的序列化形态（守卫落盘字节本身的格式不变）。"""
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
+# 冻结母版：重构前（#33 读侧收敛后、#35 写侧收敛前）同输入跑批的落盘归一文本
+PIN_RUN_JSON = (
+    """{
+  "run_id": "run-pin",
+  "created_at": "<ts>",
+  "impl": "fake",
+  "model": null,
+  "base_url": null,
+  "scripts_dir": "<tmp>/scripts",
+  "gold_dir": "<tmp>/gold",
+  "sample_count": 2,
+  "samples": [
+    {
+      "sample_id": "imcs21-dev-0001",
+      "status": "draft_ready",
+      "contract_valid": true,
+      "result_file": "imcs21-dev-0001.json",
+      "pdf_file": "imcs21-dev-0001.pdf"
+    },
+    {
+      "sample_id": "imcs21-dev-0002",
+      "status": "failed",
+      "contract_valid": null,
+      "result_file": "imcs21-dev-0002.json",
+      "pdf_file": null
+    }
+  ]
+}
+"""
+)
+
+PIN_PRODUCT_DRAFT_READY = (
+    """{
+  "sample_id": "imcs21-dev-0001",
+  "source_id": "00000001",
+  "disease": "小儿咳嗽",
+  "run_id": "run-pin",
+  "impl": "fake",
+  "model": null,
+  "base_url": null,
+  "consultation_id": "<cid>",
+  "status": "draft_ready",
+  "error": null,
+  "durations_ms": {
+    "upload_to_draft_ready": "<ms>",
+    "extractor_call": "<ms>"
+  },
+  "segments": [
+    {
+      "id": 1,
+      "speaker": "医生",
+      "start_ms": 0,
+      "end_ms": 1100,
+      "text": "您好，孩子哪里不舒服？"
+    },
+    {
+      "id": 2,
+      "speaker": "患者",
+      "start_ms": 1100,
+      "end_ms": 2800,
+      "text": "咳嗽三天了，晚上厉害，还有点发烧。"
+    },
+    {
+      "id": 3,
+      "speaker": "医生",
+      "start_ms": 2800,
+      "end_ms": 4500,
+      "text": "有痰吗？我量一下体温，再听听肺部。"
+    },
+    {
+      "id": 4,
+      "speaker": "患者",
+      "start_ms": 4500,
+      "end_ms": 5500,
+      "text": "白痰不多，精神还行。"
+    }
+  ],
+  "draft": {
+    "chief_complaint": {
+      "text": "咳嗽1周，伴低热",
+      "anchor_segment_ids": [
+        2
+      ]
+    },
+    "present_illness": {
+      "text": "咳嗽1周，夜间为重，少量白痰，伴低热",
+      "anchor_segment_ids": [
+        2,
+        4
+      ]
+    },
+    "past_history": null,
+    "allergy_history": null,
+    "physical_examination": {
+      "text": "体温37.8℃，双肺听诊未闻及明显干湿啰音",
+      "anchor_segment_ids": [
+        3
+      ]
+    },
+    "auxiliary_examination": null,
+    "diagnosis": null,
+    "treatment_plan": null
+  },
+  "contract": {
+    "schema": {
+      "ok": true,
+      "errors": []
+    },
+    "anchors": {
+      "ok": true,
+      "errors": []
+    },
+    "null_semantics": {
+      "ok": true,
+      "errors": []
+    },
+    "valid": true
+  },
+  "anchor_stats": {
+    "segment_count": 4,
+    "nonempty_field_count": 3,
+    "null_field_count": 5
+  },
+  "fabrication_check": [
+    {
+      "field_key": "chief_complaint",
+      "field_label": "主诉",
+      "text": "咳嗽1周，伴低热",
+      "anchor_segments": [
+        {
+          "segment_id": 2,
+          "speaker": "患者",
+          "text": "咳嗽三天了，晚上厉害，还有点发烧。"
+        }
+      ]
+    },
+    {
+      "field_key": "present_illness",
+      "field_label": "现病史",
+      "text": "咳嗽1周，夜间为重，少量白痰，伴低热",
+      "anchor_segments": [
+        {
+          "segment_id": 2,
+          "speaker": "患者",
+          "text": "咳嗽三天了，晚上厉害，还有点发烧。"
+        },
+        {
+          "segment_id": 4,
+          "speaker": "患者",
+          "text": "白痰不多，精神还行。"
+        }
+      ]
+    },
+    {
+      "field_key": "physical_examination",
+      "field_label": "查体",
+      "text": "体温37.8℃，双肺听诊未闻及明显干湿啰音",
+      "anchor_segments": [
+        {
+          "segment_id": 3,
+          "speaker": "医生",
+          "text": "有痰吗？我量一下体温，再听听肺部。"
+        }
+      ]
+    }
+  ],
+  "gold": {
+    "id": "imcs21-dev-0001",
+    "source_id": "00000001",
+    "disease": "小儿咳嗽",
+    "report": {
+      "主诉": "咳嗽3天",
+      "现病史": "咳嗽三天，夜间加重，伴发热",
+      "辅助检查": "暂无",
+      "既往史": "无特殊",
+      "诊断": "急性支气管炎",
+      "建议": "对症治疗"
+    }
+  },
+  "first_sample_walk": {
+    "edited_field_key": "past_history",
+    "edited_field_label": "既往史",
+    "edited_text": "（评测手填）对话未提及，医生复核时补填",
+    "finalized": true,
+    "diff": [
+      {
+        "field_key": "past_history",
+        "draft_text": null,
+        "final_text": "（评测手填）对话未提及，医生复核时补填"
+      }
+    ],
+    "pdf_file": "imcs21-dev-0001.pdf",
+    "pdf_size_bytes": "<pdf-bytes>"
+  }
+}
+"""
+)
+
+PIN_PRODUCT_FAILED = (
+    """{
+  "sample_id": "imcs21-dev-0002",
+  "source_id": "00000002",
+  "disease": "小儿腹泻",
+  "run_id": "run-pin",
+  "impl": "fake",
+  "model": null,
+  "base_url": null,
+  "consultation_id": "<cid>",
+  "status": "failed",
+  "error": "转写失败：剧本格式不合法：<tmp>/scripts/imcs21-dev-0002.json 缺少 segments 列表",
+  "durations_ms": {
+    "upload_to_draft_ready": "<ms>"
+  },
+  "segments": [],
+  "draft": null,
+  "contract": null,
+  "anchor_stats": null,
+  "fabrication_check": [],
+  "gold": null,
+  "first_sample_walk": null
+}
+"""
+)
+
+PIN_REPORT_MD = (
+    """# 评测报告（骨架）— run-pin
+
+- 运行时间：<ts>
+- 抽取实现：fake（无模型，确定性假件）
+- 样本：2 条（剧本目录 <tmp>/scripts，gold 目录 <tmp>/gold）
+- 逐样本产物：本目录 `<sample_id>.json`（格式说明见 evals/run.py 模块 docstring，是 T4 离线重算评分的输入）
+- 首样本定稿导出：`imcs21-dev-0001.pdf`（编辑字段 既往史 → 定稿 → 导出）
+
+## 一、契约校验汇总
+
+| 样本 | 状态 | schema | 锚点 | null 语义 | 非空字段 | 结论 |
+|---|---|---|---|---|---|---|
+| imcs21-dev-0001 | draft_ready | 通过 | 通过 | 通过 | 3/8 | 通过 |
+| imcs21-dev-0002 | failed | — | — | — | — | 失败：转写失败：剧本格式不合法：<tmp>/scripts/imcs21-dev-0002.json 缺少 segments 列表 |
+
+判读口径：schema=初稿符合 contracts/draft.schema.json；锚点=锚点均指向真实转写分段；null 语义=8 键恒在、对话未提及的字段为 null（ADR-0004 禁止编造）。
+
+## 二、编造核对清单（供人工判读）
+
+非空字段文本与其锚点分段原文并排。锚点即依据定位，本表不做自动语义判定；请医生在「医生判定」列逐行填写：**有依据 / 无依据**。
+
+| 样本 | 字段 | 字段文本 | 依据（锚点分段原文） | 医生判定（待复核） |
+|---|---|---|---|---|
+| imcs21-dev-0001 | 主诉 | 咳嗽1周，伴低热 | [2] 患者：咳嗽三天了，晚上厉害，还有点发烧。 | （待复核） |
+| imcs21-dev-0001 | 现病史 | 咳嗽1周，夜间为重，少量白痰，伴低热 | [2] 患者：咳嗽三天了，晚上厉害，还有点发烧。<br>[4] 患者：白痰不多，精神还行。 | （待复核） |
+| imcs21-dev-0001 | 查体 | 体温37.8℃，双肺听诊未闻及明显干湿啰音 | [3] 医生：有痰吗？我量一下体温，再听听肺部。 | （待复核） |
+
+## 三、think/format 结论（占位）
+
+- think 模式结论：（待填：真机评测后按 backend/app/ollama_extractor.py 冒烟记录补结论）
+- format（结构化输出）结论：（待填：契约 schema 作为 format 的可行性与稳定性）
+
+## 四、35B / 8B 对照（占位）
+
+T5 用 `--model` 分别以 35B 档 / 8B 档各跑一批后填写；数据来源为两个 run 目录的逐样本 JSON（run.json 的 impl/model 字段分组）。
+
+| 指标 | 35B 档 | 8B 档 |
+|---|---|---|
+| 契约通过率 | 待填 | 待填 |
+| 抽取调用耗时均值（ms） | 待填 | 待填 |
+| 锚点剔除数（编造锚点） | 待填 | 待填 |
+| 编造核对清单无依据行数 | 待填 | 待填 |
+
+## 五、耗时统计（本批）
+
+| 样本 | 上传→初稿就绪 (ms) | 抽取调用 (ms) |
+|---|---|---|
+| imcs21-dev-0001 | <ms> | <ms> |
+| imcs21-dev-0002 | <ms> | （null） |
+"""
+)
+
+
+def test_run_batch_artifacts_byte_identical_to_frozen_format(tmp_path):
+    """#35 回归钉：跑批编排器经 RunDir 写侧落盘后，同一输入的 run.json /
+    逐样本产物 / report.md 归一动态叶子后与重构前母版逐字节一致（键集、
+    键序、嵌套、取值全冻结；draft_ready 与 failed 两形态、首样本走查、
+    gold 对齐一并钉住）。"""
+    from evals.run import run_batch
+
+    scripts_dir = tmp_path / "scripts"
+    write_script(scripts_dir, "imcs21-dev-0001")
+    (scripts_dir / "imcs21-dev-0002.json").write_text(
+        json.dumps(
+            {
+                "id": "imcs21-dev-0002", "source_id": "00000002", "disease": "小儿腹泻",
+                "segments": "不是列表",  # 剧本转写器拒绝 → failed 样本（失败形态一并钉住）
+            },
+            ensure_ascii=False, indent=2,
+        ) + "\n",
+        encoding="utf-8",
+    )
+    write_gold(tmp_path / "gold", "imcs21-dev-0001")
+
+    run_batch(
+        scripts_dir=scripts_dir,
+        gold_dir=tmp_path / "gold",
+        out_root=tmp_path / "runs",
+        extractor=FakeExtractor(),
+        impl="fake",
+        run_id="run-pin",
+    )
+    run_dir = tmp_path / "runs" / "run-pin"
+
+    # 三份 JSON 产物：落盘字节为 dump_json 规范形态；归一动态叶子后与母版逐字节一致
+    for name, frozen in (
+        ("run.json", PIN_RUN_JSON),
+        ("imcs21-dev-0001.json", PIN_PRODUCT_DRAFT_READY),
+        ("imcs21-dev-0002.json", PIN_PRODUCT_FAILED),
+    ):
+        raw = (run_dir / name).read_text(encoding="utf-8")
+        payload = json.loads(raw)
+        assert raw == _canonical_json(payload), f"{name} 落盘字节非 dump_json 规范形态"
+        normalized = _canonical_json(_normalize_run_artifact(payload)).replace(str(tmp_path), "<tmp>")
+        assert normalized == frozen, f"{name} 与重构前冻结母版不一致"
+
+    # 报告骨架：时间戳行 / 耗时单元格 / 临时目录路径归一后逐字节一致
+    report = (run_dir / "report.md").read_text(encoding="utf-8")
+    report = re.sub(r"运行时间：\S+", "运行时间：<ts>", report)
+    report = re.sub(r"(?<=\| )\d+(\.\d+)?(?= \|)", "<ms>", report)
+    assert report.replace(str(tmp_path), "<tmp>") == PIN_REPORT_MD
 
