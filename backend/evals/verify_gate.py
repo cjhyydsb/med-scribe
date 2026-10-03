@@ -74,7 +74,13 @@ from evals._judge_client import (
     parse_fields_response,
 )
 from evals.output import dump_json, md_cell
-from evals.run import FIELD_LABELS, build_fabrication_check, check_contract
+from evals.run_dir import (
+    FIELD_LABELS,
+    RunDir,
+    anchor_stats_view,
+    build_fabrication_check,
+    check_contract,
+)
 # 崩溃谷规避复用共享底座的常量与填充（不重造）：Ollama 0.35.0 + qwen3.6:35b-a3b
 # 对总长 2600–4200 字符的 prompt 确定性 CUDA 崩溃，不足下限时用无操作指令行确定性
 # 填充，见 evals._judge_client.PROMPT_CHAR_FLOOR 注释（唯一源，与判定层
@@ -343,13 +349,6 @@ def _verify_with_retry(
 # ---- 门控主流程：读源 run → 判定 → 写门控新 run 目录 ----
 
 
-def _load_products(source_dir: Path, manifest: dict) -> list[dict]:
-    return [
-        json.loads((source_dir / entry["result_file"]).read_text(encoding="utf-8"))
-        for entry in manifest.get("samples", [])
-    ]
-
-
 def _apply_gate(product: dict, judgments: dict[str, dict], gate_meta: dict) -> tuple[dict, list[dict]]:
     """单样本门控：不过关字段降 null、派生块重算、verify_gate 判定块落产物。
 
@@ -402,11 +401,9 @@ def _apply_gate(product: dict, judgments: dict[str, dict], gate_meta: dict) -> t
         build_fabrication_check(gated_draft, segments) if segments else []
     )
     stats = dict(product.get("anchor_stats") or {})
-    stats.update({
-        "segment_count": len(segments),
-        "nonempty_field_count": sum(1 for v in gated_draft.values() if v is not None),
-        "null_field_count": sum(1 for v in gated_draft.values() if v is None),
-    })
+    # 锚点统计基础三键经派生视图重算（核验门对视图的消费：只读视图值，
+    # 抽取期计数器增量原样保留在 stats 里）
+    stats.update(anchor_stats_view(gated_draft, segments))
     gated["anchor_stats"] = stats
     return gated, field_rows
 
@@ -423,14 +420,12 @@ def gate_run(
     源目录逐字节不动；输出目录默认 <源目录名>-gated，已存在时须为本源 run 的既有
     门控产物（verify-gate.json 标记匹配）才允许重做，异己目录/指向源目录均拒绝。
     核验失败（重试一次后）抛 VerifierUnavailableError，不写任何产物。
+    读侧经 evals.run_dir.RunDir（四读方同一缝）：清单缺失与产物缺失统一报错口径，
+    对跑批编排器（evals.run）的回读 import 就此消失。
     """
     source_dir = Path(source_dir).resolve()
-    manifest_path = source_dir / "run.json"
-    if not manifest_path.is_file():
-        raise FileNotFoundError(
-            f"run 目录缺少 run.json：{source_dir}（应指向 evals.run 产出的 run 目录）"
-        )
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    rundir = RunDir.open(source_dir)  # 清单缺失统一报错口径（读侧缝）
+    manifest = rundir.manifest
     out_dir = Path(out_dir) if out_dir is not None \
         else source_dir.parent / f"{source_dir.name}-gated"
     if out_dir.resolve() == source_dir:
@@ -439,7 +434,7 @@ def gate_run(
 
     cache_path = out_dir / VERIFIER_CACHE_FILENAME
     cached_entries = _load_cache(cache_path, refresh)
-    products = _load_products(source_dir, manifest)
+    products = rundir.products
 
     # 核验阶段（不落盘）：逐样本单次调用覆盖全部非空字段
     judged: dict[str, dict[str, dict]] = {}

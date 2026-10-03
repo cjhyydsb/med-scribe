@@ -238,3 +238,71 @@ def test_anchor_stats_view_counts_all_null_and_full_drafts():
         "segment_count": 0, "nonempty_field_count": 0, "null_field_count": 8,
     }
     assert anchor_stats_view(_draft_with(), SEGMENTS)["nonempty_field_count"] == 1
+
+
+# ---------- 切片 4：四读方过同一缝（读侧收敛的可见行为） ----------
+
+
+def test_missing_manifest_error_shared_by_score_semantic_and_gate(tmp_path):
+    """统一报错口径：第一口径评分 / 语义评分 / 核验门对清单缺失报同一消息
+    （RunDir.open 单源；此前 verify_gate 自带第二套文案）。"""
+    from evals.score import score_run
+    from evals.score_semantic import score_run_semantic
+    from evals.verify_gate import FieldVerifier, gate_run
+
+    empty = tmp_path / "no-run"
+    empty.mkdir()
+    expected = (
+        f"run 目录缺少 run.json：{empty}（应指向 evals.run 产出的 <out>/<run_id> 目录）"
+    )
+    with pytest.raises(FileNotFoundError) as score_exc:
+        score_run(empty)
+    with pytest.raises(FileNotFoundError) as semantic_exc:
+        score_run_semantic(empty, judge=None)
+    verifier = FieldVerifier(
+        model="m", base_url="http://ollama.test:11434", transport=lambda **kwargs: None
+    )
+    with pytest.raises(FileNotFoundError) as gate_exc:
+        gate_run(empty, verifier=verifier)
+    assert str(score_exc.value) == expected
+    assert str(semantic_exc.value) == expected
+    assert str(gate_exc.value) == expected
+
+
+def test_score_run_semantic_reads_products_once(tmp_path, monkeypatch):
+    """评分链路单次 I/O：语义评分每个产物文件只读盘一遍（此前 v1 确定层一遍 +
+    判定条目派生再全量读一遍）。"""
+    from eval_run_fixture import build_run_dir, make_product
+    from evals.score_semantic import score_run_semantic
+
+    draft = {key: None for key in DRAFT_FIELD_KEYS}
+    draft["chief_complaint"] = {"text": "咳嗽3天", "anchor_segment_ids": [1]}
+    product = make_product(
+        "s1",
+        draft=draft,
+        gold_report={"主诉": "咳嗽3天", "现病史": None, "既往史": None,
+                     "辅助检查": None, "诊断": None, "建议": None},
+    )
+    run_dir = build_run_dir(tmp_path, [product])
+
+    counts: Counter = Counter()
+    original = Path.read_text
+
+    def counting_read(self, *args, **kwargs):
+        counts[self.name] += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read)
+    payload = score_run_semantic(run_dir, judge=None)
+    assert payload["samples"][0]["scored"] is True  # 前置：载荷正常产出
+    assert counts["run.json"] == 1
+    assert counts["s1.json"] == 1
+
+
+def test_render_report_reads_through_run_dir(tmp_path):
+    """跑批报告渲染读方过同一缝：经 RunDir 打开既有目录渲染 == 内存清单/产物
+    渲染（逐字节一致；跑批进行中的写侧调用仍传内存数据，写侧收敛是 #35）。"""
+    from evals.run import render_report
+
+    rundir = RunDir.open(_run_fake_batch(tmp_path))
+    assert render_report(rundir) == render_report(rundir.manifest, rundir.products)

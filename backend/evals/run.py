@@ -70,7 +70,7 @@ from app.extraction import DRAFT_FIELD_KEYS, Extractor, TranscriptSegmentWithId
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL, build_extractor
 from evals.eval_app import create_eval_app
 from evals.output import dump_json, md_cell, sanitize_tag
-from evals.run_dir import FIELD_LABELS, build_fabrication_check, check_contract
+from evals.run_dir import FIELD_LABELS, RunDir, build_fabrication_check, check_contract
 # 产物读侧与派生视图的唯一源在 evals.run_dir（票 #33）：FIELD_LABELS /
 # check_contract / build_fabrication_check 经此重导出，历史 import 路径
 # （from evals.run import ...）继续可用；读方（评分/核验门/报告渲染）应直取 run_dir。
@@ -332,13 +332,20 @@ def _check_cell(ok: bool | None) -> str:
     return "通过" if ok else "—"
 
 
-def render_report(manifest: dict, products: list[dict]) -> str:
+def render_report(manifest: dict | RunDir, products: list[dict] | None = None) -> str:
     """渲染报告骨架 markdown（中文）。
+
+    读侧经 RunDir（四读方同一缝，票 #33）：传已打开的 RunDir 时按其清单与
+    产物渲染；跑批进行中（写侧未落盘完成）传内存清单与产物——两种入参渲染
+    逐字节一致（写侧收敛到 RunDir 是 #35）。
 
     契约校验汇总表与编造核对清单表由本批产物直接生成；think/format 结论、
     35B/8B 对照为占位节（真机评测后人工/T4 填写）；编造核对清单带
     「医生判定（待复核）」列——锚点即依据定位，不做自动语义判定。
     """
+    if isinstance(manifest, RunDir):
+        rundir = manifest
+        manifest, products = rundir.manifest, rundir.products
     lines: list[str] = []
     impl_desc = manifest["impl"]
     if manifest.get("model"):
