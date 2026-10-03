@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import sqlite3
 
-from test_consultations_api import wav_bytes, wait_for_status
+from conftest import wait_for_status
+from test_consultations_api import wav_bytes
 from test_draft_api import GatedExtractor
 
 
@@ -294,3 +295,78 @@ def test_delete_cleans_edit_and_final_tables(make_client, tmp_path):
             assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0, table
     finally:
         conn.close()
+
+
+# ---------- HTTP 契约冻结（#37）：404/409 行为与报错口径逐字节不变 ----------
+
+
+def _request(client, method: str, path: str, json_body):
+    if json_body is None:
+        return getattr(client, method)(path)
+    return getattr(client, method)(path, json=json_body)
+
+
+def test_http_contract_404_wording_frozen(make_client):
+    """五条问诊路由对不存在的问诊统一 404，报错原文「问诊不存在」。"""
+    cases = [
+        ("put", "/api/consultations/not-exist/draft-fields/chief_complaint", {"text": "x"}),
+        ("put", "/api/consultations/not-exist/patient", {"name": "张三"}),
+        ("post", "/api/consultations/not-exist/finalize", None),
+        ("get", "/api/consultations/not-exist/diff", None),
+        ("get", "/api/consultations/not-exist/export.pdf", None),
+    ]
+    with make_client() as client:
+        for method, path, json_body in cases:
+            resp = _request(client, method, path, json_body)
+            assert resp.status_code == 404, (method, path)
+            assert resp.json()["detail"] == "问诊不存在", (method, path)
+
+
+def test_http_contract_409_wording_frozen(make_client):
+    """五条路由状态不符统一 409，报错原文逐字节冻结（映射收敛前后不变）。"""
+    with make_client() as client:
+        cid = upload_and_wait_draft(client)
+        before_finalize = [
+            (
+                "get",
+                f"/api/consultations/{cid}/diff",
+                None,
+                "问诊当前状态为 draft_ready，查看初稿与定稿的差异仅在 finalized 状态下允许",
+            ),
+            (
+                "get",
+                f"/api/consultations/{cid}/export.pdf",
+                None,
+                "问诊当前状态为 draft_ready，导出 PDF 仅在 finalized 状态下允许",
+            ),
+        ]
+        for method, path, json_body, wording in before_finalize:
+            resp = _request(client, method, path, json_body)
+            assert resp.status_code == 409, path
+            assert resp.json()["detail"] == wording, path
+
+        assert client.post(f"/api/consultations/{cid}/finalize").status_code == 200
+        after_finalize = [
+            (
+                "put",
+                f"/api/consultations/{cid}/draft-fields/chief_complaint",
+                {"text": "定稿后偷改"},
+                "问诊当前状态为 finalized，编辑病历字段仅在 draft_ready 状态下允许",
+            ),
+            (
+                "put",
+                f"/api/consultations/{cid}/patient",
+                {"name": "李四"},
+                "问诊当前状态为 finalized，修改患者信息仅在定稿前允许",
+            ),
+            (
+                "post",
+                f"/api/consultations/{cid}/finalize",
+                None,
+                "问诊当前状态为 finalized，保存定稿仅在 draft_ready 状态下允许",
+            ),
+        ]
+        for method, path, json_body, wording in after_finalize:
+            resp = _request(client, method, path, json_body)
+            assert resp.status_code == 409, path
+            assert resp.json()["detail"] == wording, path

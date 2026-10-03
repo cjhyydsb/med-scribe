@@ -11,7 +11,7 @@ from app.audio import AudioNamer, consultation_id_namer, save_audio
 from app.config import AppConfig
 from app.consultation import ConsultationStatus
 from app.contracts import validate_draft_payload
-from app.db import Database, InvalidStatusError
+from app.db import Database, FINAL_VISIBLE_STATUSES, InvalidStatusError
 from app.extraction import Draft, Extractor, TranscriptSegmentWithId
 from app.pdf_export import export_filename, render_medical_record_pdf
 from app.transcription import Transcriber
@@ -95,7 +95,7 @@ class ConsultationService:
         """保存定稿：把当前工作副本冻结为定稿，返回问诊详情（含初稿快照与定稿）。"""
         self._db.finalize_consultation(consultation_id)
         record = self._db.get_consultation(consultation_id)
-        if record is None:  # _require_status 已保证存在，防御性兜底
+        if record is None:  # 统一迁移入口已保证存在，防御性兜底
             raise KeyError(consultation_id)
         return record
 
@@ -104,11 +104,14 @@ class ConsultationService:
         return self._db.get_diff(consultation_id)
 
     def export_pdf(self, consultation_id: str) -> tuple[str, bytes]:
-        """导出定稿病历 PDF（仅 finalized 态允许），返回 (文件名, PDF 字节)。"""
+        """导出定稿病历 PDF（仅 finalized 态允许），返回 (文件名, PDF 字节)。
+
+        前置校验与详情载荷组装共用可见性一处裁决（FINAL_VISIBLE_STATUSES）。
+        """
         record = self._db.get_consultation(consultation_id)
         if record is None:
             raise KeyError(consultation_id)
-        if record["status"] != ConsultationStatus.FINALIZED.value:
+        if record["status"] not in FINAL_VISIBLE_STATUSES:
             raise InvalidStatusError(
                 f"问诊当前状态为 {record['status']}，导出 PDF 仅在 "
                 f"{ConsultationStatus.FINALIZED.value} 状态下允许"

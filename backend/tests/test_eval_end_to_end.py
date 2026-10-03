@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import io
 import json
-import time
 import wave
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
 
 from app.config import AppConfig
 from app.service import ConsultationService
+from conftest import wait_for_status
 from evals import eval_app
 from evals.eval_app import create_eval_app, keep_original_namer
 
@@ -42,18 +41,6 @@ def write_script(scripts_dir: Path, name: str) -> None:
     (scripts_dir / f"{name}.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-
-
-def wait_for_status(client: TestClient, consultation_id: str, statuses: set[str], timeout=5.0) -> dict:
-    deadline = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < deadline:
-        body = client.get(f"/api/consultations/{consultation_id}").json()
-        last = body["status"]
-        if last in statuses:
-            return body
-        time.sleep(0.02)
-    pytest.fail(f"等待问诊状态 {sorted(statuses)} 超时，最后状态为 {last}")
 
 
 def test_upload_placeholder_audio_transcribes_script(tmp_path):

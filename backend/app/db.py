@@ -4,6 +4,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 from app.consultation import ConsultationStatus
 from app.extraction import DRAFT_FIELD_KEYS, Draft, TranscriptSegmentWithId
@@ -12,6 +13,53 @@ from app.transcription import TranscriptSegment
 
 class InvalidStatusError(RuntimeError):
     """问诊当前状态不允许该操作（HTTP 层映射为 409）。"""
+
+
+class _Transition(NamedTuple):
+    """一条合法迁移：报错口径的中文动作名 + 是否需人工触发（定稿）。"""
+
+    action: str
+    manual: bool = False
+
+
+#: 问诊状态机合法迁移表（迁移合法性的唯一数据定义，db 持有）。
+#: 全部状态 UPDATE（含定稿）统一经 _transition 查此表执行，表外组合一律非法。
+_LEGAL_TRANSITIONS: dict[tuple[ConsultationStatus, ConsultationStatus], _Transition] = {
+    (ConsultationStatus.PENDING, ConsultationStatus.TRANSCRIBING): _Transition("开始转写"),
+    (ConsultationStatus.TRANSCRIBING, ConsultationStatus.TRANSCRIBED): _Transition("完成转写"),
+    (ConsultationStatus.TRANSCRIBING, ConsultationStatus.FAILED): _Transition("标记转写失败"),
+    (ConsultationStatus.TRANSCRIBED, ConsultationStatus.EXTRACTING): _Transition("开始抽取"),
+    (ConsultationStatus.EXTRACTING, ConsultationStatus.DRAFT_READY): _Transition("完成初稿"),
+    (ConsultationStatus.EXTRACTING, ConsultationStatus.FAILED): _Transition("标记初稿生成失败"),
+    (ConsultationStatus.DRAFT_READY, ConsultationStatus.FINALIZED): _Transition("保存定稿", manual=True),
+}
+
+
+def is_legal_transition(from_status: ConsultationStatus, to_status: ConsultationStatus) -> bool:
+    """迁移合法性一处裁决（对外只读 interface）：(from, to) 是否为合法迁移。
+
+    非法迁移的断言（测试与文档）经此查询，不触私有表。
+    """
+    return (from_status, to_status) in _LEGAL_TRANSITIONS
+
+
+def legal_transitions() -> tuple[tuple[ConsultationStatus, ConsultationStatus], ...]:
+    """合法迁移表的只读视图（迁移对全集，供测试断言表形状）。"""
+    return tuple(_LEGAL_TRANSITIONS)
+
+
+#: 终态判定一处裁决（自迁移表推导，值集合，与详情 JSON 的 status 直接比对）：
+#: 自动迁移的终点且非自动迁移起点的状态——draft_ready（出边仅剩人工定稿）与
+#: failed（吸收态），即上传后后台管线必然停驻的状态。评测轮询与测试等待
+#: 「等到停」共用此口径，不再各自声明。
+_AUTOMATIC_EDGES = {
+    (src, dst) for (src, dst), spec in _LEGAL_TRANSITIONS.items() if not spec.manual
+}
+PIPELINE_TERMINAL_STATUSES = frozenset(
+    dst.value
+    for _src, dst in _AUTOMATIC_EDGES
+    if dst not in {src for src, _d in _AUTOMATIC_EDGES}
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS consultations (
@@ -61,10 +109,13 @@ CREATE TABLE IF NOT EXISTS final_fields (
 #: init_schema 里按此清单做增量迁移。
 _PATIENT_COLUMNS = ("patient_name", "patient_gender", "patient_age")
 
-#: 初稿（快照）/工作副本/定稿可见的状态集合。
-_DRAFT_VISIBLE_STATUSES = frozenset(
+#: 状态可见性一处裁决：初稿快照与工作副本在 draft_ready/finalized 可见；
+#: 定稿仅 finalized 可见（导出 PDF 的前置校验同此口径）。详情载荷组装
+#: （get_consultation）与服务层导出门（service.export_pdf）共用，不再三份声明。
+DRAFT_VISIBLE_STATUSES = frozenset(
     {ConsultationStatus.DRAFT_READY.value, ConsultationStatus.FINALIZED.value}
 )
+FINAL_VISIBLE_STATUSES = frozenset({ConsultationStatus.FINALIZED.value})
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -146,14 +197,14 @@ class Database:
             "age": record.pop("patient_age"),
         }
         record["segments"] = [dict(seg) for seg in segments]
-        # 初稿快照（系统首次生成，不可变）与当前工作副本（表单编辑内容）
-        record["draft"] = self._fields_payload(draft_rows, status, visible=_DRAFT_VISIBLE_STATUSES)
+        # 可见性经一处裁决：初稿快照（系统首次生成，不可变）与当前工作副本
+        # （表单编辑内容）同为 draft_ready/finalized 可见；定稿仅 finalized 可见
+        record["draft"] = self._fields_payload(draft_rows, status, visible=DRAFT_VISIBLE_STATUSES)
         record["working_draft"] = self._fields_payload(
-            working_rows, status, visible=_DRAFT_VISIBLE_STATUSES
+            working_rows, status, visible=DRAFT_VISIBLE_STATUSES
         )
-        # 定稿仅在 finalized 态可见
         record["final"] = self._fields_payload(
-            final_rows, status, visible=frozenset({ConsultationStatus.FINALIZED.value})
+            final_rows, status, visible=FINAL_VISIBLE_STATUSES
         )
         return record
 
@@ -194,7 +245,6 @@ class Database:
                 consultation_id,
                 from_status=ConsultationStatus.PENDING,
                 to_status=ConsultationStatus.TRANSCRIBING,
-                action="开始转写",
             )
 
     def finish_transcription(
@@ -218,7 +268,6 @@ class Database:
                 consultation_id,
                 from_status=ConsultationStatus.TRANSCRIBING,
                 to_status=ConsultationStatus.TRANSCRIBED,
-                action="完成转写",
             )
             conn.execute(
                 "DELETE FROM transcript_segments WHERE consultation_id = ?", (consultation_id,)
@@ -240,7 +289,6 @@ class Database:
                 consultation_id,
                 from_status=ConsultationStatus.TRANSCRIBING,
                 to_status=ConsultationStatus.FAILED,
-                action="标记转写失败",
                 error_message=message,
                 required=False,
             )
@@ -272,7 +320,6 @@ class Database:
                 consultation_id,
                 from_status=ConsultationStatus.TRANSCRIBED,
                 to_status=ConsultationStatus.EXTRACTING,
-                action="开始抽取",
             )
 
     def save_draft(self, consultation_id: str, draft: Draft) -> None:
@@ -299,7 +346,6 @@ class Database:
                 consultation_id,
                 from_status=ConsultationStatus.EXTRACTING,
                 to_status=ConsultationStatus.DRAFT_READY,
-                action="完成初稿",
             )
             for table in ("draft_fields", "draft_working_fields"):
                 conn.execute(
@@ -372,17 +418,37 @@ class Database:
         *,
         from_status: ConsultationStatus,
         to_status: ConsultationStatus,
-        action: str,
         error_message: str | None = None,
         required: bool = True,
+        gated: bool = False,
     ) -> None:
-        """同形条件状态流转：仅当问诊处于 from_status 时更新为 to_status。
+        """统一迁移入口：合法迁移表 _LEGAL_TRANSITIONS 的唯一执行点。
 
-        六处状态机 UPDATE 的统一形状（调用方在同事务内做各自的附加写入）：
-        - error_message 非 None 时一并写入（失败兜底路径）；
-        - required=True 要求流转必须命中（rowcount=1），否则视为状态被并发改走，
-          抛 RuntimeError；required=False 用于失败兜底——不覆盖他方状态、也不报错。
+        迁移对 (from, to) 必须在表内（表外组合是编程错误，ValueError）；
+        动作名（报错口径）取自表数据，调用方不再自带。两种拒绝方式：
+        - gated=True（HTTP 触发的迁移，目前仅定稿）：先查后改——问诊不存在
+          → KeyError（HTTP 404）；状态不符 → InvalidStatusError（HTTP 409，
+          报错口径与 _require_status 同形）；随后仍以条件 UPDATE 落盘。
+        - gated=False（后台任务迁移）：条件 UPDATE，rowcount≠1 且 required=True
+          视为状态被并发改走，抛 RuntimeError；required=False 为失败兜底
+          ——不覆盖他方状态、也不报错。
         """
+        spec = _LEGAL_TRANSITIONS.get((from_status, to_status))
+        if spec is None:
+            raise ValueError(
+                f"非法状态迁移：{from_status.value} → {to_status.value} 不在合法迁移表中"
+            )
+        if gated:
+            row = conn.execute(
+                "SELECT status FROM consultations WHERE id = ?", (consultation_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(consultation_id)
+            if row["status"] != from_status.value:
+                raise InvalidStatusError(
+                    f"问诊当前状态为 {row['status']}，{spec.action}仅在 "
+                    f"{from_status.value} 状态下允许"
+                )
         if error_message is None:
             cur = conn.execute(
                 "UPDATE consultations SET status = ? WHERE id = ? AND status = ?",
@@ -396,7 +462,7 @@ class Database:
             )
         if required and cur.rowcount != 1:
             raise RuntimeError(
-                f"问诊 {consultation_id} 不处于 {from_status.value} 状态，无法{action}"
+                f"问诊 {consultation_id} 不处于 {from_status.value} 状态，无法{spec.action}"
             )
 
     @staticmethod
@@ -419,15 +485,17 @@ class Database:
     def finalize_consultation(self, consultation_id: str) -> None:
         """状态机流转：draft_ready → finalized，把当前工作副本冻结为定稿（同一事务）。
 
+        迁移经统一入口 _transition（gated）：问诊不存在 → KeyError（HTTP 404）；
+        非 draft_ready → InvalidStatusError（HTTP 409，口径不变）。
         定稿内容（final_fields）= 医生编辑后的最终版本；初稿快照（draft_fields）不动。
         """
         with _connect(self._db_path) as conn:
-            self._require_status(
-                conn, consultation_id, ConsultationStatus.DRAFT_READY, "保存定稿"
-            )
-            conn.execute(
-                "UPDATE consultations SET status = ? WHERE id = ?",
-                (ConsultationStatus.FINALIZED.value, consultation_id),
+            self._transition(
+                conn,
+                consultation_id,
+                from_status=ConsultationStatus.DRAFT_READY,
+                to_status=ConsultationStatus.FINALIZED,
+                gated=True,
             )
             conn.execute(
                 "DELETE FROM final_fields WHERE consultation_id = ?", (consultation_id,)
@@ -470,7 +538,6 @@ class Database:
                 consultation_id,
                 from_status=ConsultationStatus.EXTRACTING,
                 to_status=ConsultationStatus.FAILED,
-                action="标记初稿生成失败",
                 error_message=message,
                 required=False,
             )

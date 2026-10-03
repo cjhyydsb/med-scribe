@@ -10,7 +10,8 @@ import threading
 
 from app.extraction import DRAFT_FIELD_KEYS, Draft, DraftFieldValue
 
-from test_consultations_api import wav_bytes, wait_for_status
+from conftest import wait_for_status
+from test_consultations_api import wav_bytes
 
 
 class GatedExtractor:

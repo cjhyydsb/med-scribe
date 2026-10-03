@@ -71,10 +71,12 @@ from typing import Protocol
 from fastapi.testclient import TestClient
 
 from app.config import AppConfig
+from app.db import PIPELINE_TERMINAL_STATUSES
 from app.extraction import DRAFT_FIELD_KEYS, Extractor, TranscriptSegmentWithId
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL, build_extractor
 from evals.eval_app import create_eval_app
 from evals.output import md_cell, sanitize_tag
+from evals.polling import poll_consultation_status
 from evals.run_dir import (
     FIELD_LABELS,
     RunDir,
@@ -88,9 +90,9 @@ from evals.run_dir import (
 # check_contract / build_fabrication_check / RunMeta 经此重导出，历史 import
 # 路径（from evals.run import ...）继续可用；读方（评分/核验门/报告渲染）与
 # 写方（本编排器）各自直取 run_dir——清单条目与逐样本产物不再内联构造。
-
-#: 终态集合：draft_ready（初稿就绪）或 failed（转写/抽取任一环节失败）。
-_TERMINAL_STATUSES = frozenset({"draft_ready", "failed"})
+# 终态判定与轮询循环同样不自带（#37）：终态集合一处裁决于 db
+# （PIPELINE_TERMINAL_STATUSES，自合法迁移表推导），轮询内核一份于
+# evals.polling（评测与测试共用）。
 
 
 class TimingExtractor:
@@ -149,20 +151,6 @@ def _counter_snapshot(extractor: object) -> dict[str, int] | None:
     }
 
 
-def _poll_terminal(
-    client: TestClient, consultation_id: str, *, interval_s: float, timeout_s: float
-) -> tuple[dict, bool]:
-    """轮询问诊详情到终态；返回 (详情, 是否到达终态)。"""
-    deadline = time.monotonic() + timeout_s
-    detail = client.get(f"/api/consultations/{consultation_id}").json()
-    while detail["status"] not in _TERMINAL_STATUSES:
-        if time.monotonic() >= deadline:
-            return detail, False
-        time.sleep(interval_s)
-        detail = client.get(f"/api/consultations/{consultation_id}").json()
-    return detail, True
-
-
 def run_sample(
     client: TestClient,
     script_path: Path,
@@ -211,9 +199,12 @@ def run_sample(
     consultation_id = upload.json()["id"]
     product["consultation_id"] = consultation_id
 
-    detail, reached = _poll_terminal(
+    # 轮询内核一份（evals.polling，#37）：终态集合经 db 一处裁决，超时返回
+    # (最后详情, False)，由跑批记 timeout 产物
+    detail, reached = poll_consultation_status(
         client,
         consultation_id,
+        statuses=PIPELINE_TERMINAL_STATUSES,
         interval_s=poll_interval_s,
         timeout_s=poll_timeout_s,
     )

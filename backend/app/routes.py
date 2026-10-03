@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, Response, UploadFile
@@ -10,6 +12,19 @@ from app.db import InvalidStatusError
 from app.extraction import DRAFT_FIELD_KEYS
 
 api_router = APIRouter(prefix="/api")
+
+
+@contextmanager
+def consultation_http_errors() -> Iterator[None]:
+    """问诊级异常 → HTTP 映射（一处定义，五个处理路径共用）：
+    KeyError → 404「问诊不存在」；InvalidStatusError → 409（detail 为异常原文）。
+    """
+    try:
+        yield
+    except KeyError:
+        raise HTTPException(status_code=404, detail="问诊不存在")
+    except InvalidStatusError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 class EditDraftFieldRequest(BaseModel):
@@ -56,66 +71,46 @@ def edit_draft_field(
     """编辑当前工作副本的单个病历字段（仅初稿就绪后、定稿前）。"""
     if field_key not in DRAFT_FIELD_KEYS:
         raise HTTPException(status_code=404, detail="未知的病历字段")
-    try:
+    with consultation_http_errors():
         value = request.app.state.service.edit_draft_field(
             consultation_id, field_key, body.text
         )
-    except KeyError:
-        raise HTTPException(status_code=404, detail="问诊不存在")
-    except InvalidStatusError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
     return {"field_key": field_key, "value": value}
 
 
 @api_router.put("/consultations/{consultation_id}/patient")
 def update_patient(consultation_id: str, body: PatientInfoRequest, request: Request):
     """手填患者姓名/性别/年龄（问诊级元数据，随病历保存；定稿后锁定）。"""
-    try:
+    with consultation_http_errors():
         patient = request.app.state.service.update_patient_info(
             consultation_id,
             name=body.name,
             gender=body.gender,
             age=body.age,
         )
-    except KeyError:
-        raise HTTPException(status_code=404, detail="问诊不存在")
-    except InvalidStatusError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
     return patient
 
 
 @api_router.post("/consultations/{consultation_id}/finalize")
 def finalize_consultation(consultation_id: str, request: Request):
     """保存定稿：当前工作副本冻结为定稿，初稿快照原样留存。"""
-    try:
+    with consultation_http_errors():
         return request.app.state.service.finalize_consultation(consultation_id)
-    except KeyError:
-        raise HTTPException(status_code=404, detail="问诊不存在")
-    except InvalidStatusError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
 
 
 @api_router.get("/consultations/{consultation_id}/diff")
 def get_diff(consultation_id: str, request: Request):
     """初稿与定稿的字段级差异：只列真正改动的字段（改前/改后）。"""
-    try:
+    with consultation_http_errors():
         changes = request.app.state.service.get_diff(consultation_id)
-    except KeyError:
-        raise HTTPException(status_code=404, detail="问诊不存在")
-    except InvalidStatusError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
     return {"changes": changes}
 
 
 @api_router.get("/consultations/{consultation_id}/export.pdf")
 def export_consultation_pdf(consultation_id: str, request: Request):
     """导出定稿病历 PDF（服务端渲染，通用门诊病历版式；仅定稿后允许）。"""
-    try:
+    with consultation_http_errors():
         filename, pdf_bytes = request.app.state.service.export_pdf(consultation_id)
-    except KeyError:
-        raise HTTPException(status_code=404, detail="问诊不存在")
-    except InvalidStatusError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
     # inline 供浏览器预览；filename* 用 RFC 5987 编码中文文件名
     disposition = f"inline; filename=record.pdf; filename*=UTF-8''{quote(filename)}"
     return Response(

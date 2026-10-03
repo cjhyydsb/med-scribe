@@ -15,19 +15,7 @@ from app.fake_extractor import FakeExtractor
 from app.fake_transcriber import FakeTranscriber
 from app.main import create_app
 from app.transcription import TranscriptSegment
-
-
-def wait_for_status(client, consultation_id, statuses, timeout=5.0) -> dict:
-    """轮询问诊详情直到进入给定状态集合，超时则失败。"""
-    deadline = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < deadline:
-        body = client.get(f"/api/consultations/{consultation_id}").json()
-        last = body["status"]
-        if last in statuses:
-            return body
-        time.sleep(0.02)
-    pytest.fail(f"等待问诊状态 {sorted(statuses)} 超时，最后状态为 {last}")
+from conftest import wait_for_status
 
 
 class GatedTranscriber:

@@ -13,7 +13,8 @@ from urllib.parse import quote
 
 from pypdf import PdfReader
 
-from test_consultations_api import wav_bytes, wait_for_status
+from conftest import wait_for_status
+from test_consultations_api import wav_bytes
 from test_edit_and_finalize import edit_field
 
 
