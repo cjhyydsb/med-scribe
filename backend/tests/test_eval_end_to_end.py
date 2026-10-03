@@ -12,7 +12,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import AppConfig
-from evals.eval_app import create_eval_app
+from app.service import ConsultationService
+from evals import eval_app
+from evals.eval_app import create_eval_app, keep_original_namer
 
 
 def wav_bytes(n_frames: int = 100) -> bytes:
@@ -114,3 +116,34 @@ def test_upload_audio_keeps_original_filename_for_stem_lookup(tmp_path):
 
     saved = [p.name for p in (tmp_path / "audio").iterdir()]
     assert saved == ["imcs21-dev-0001.wav"]
+
+
+# ---------- 装配方式守卫：靠注入命名策略，不做运行时方法替换（#34） ----------
+
+
+def test_eval_app_reuses_product_service_without_method_patches(tmp_path):
+    """评测耦合面只有注入：service 是产品实例，无实例级方法替换（影子实现痕迹）。"""
+    config = AppConfig(db_path=tmp_path / "eval.db", audio_dir=tmp_path / "audio")
+    app = create_eval_app(config, tmp_path / "scripts")
+
+    service = app.state.service
+    assert isinstance(service, ConsultationService)
+    # 影子实现靠把方法绑到实例上（service.create_from_upload = ...）；
+    # 实例 __dict__ 里不得出现任何产品方法名。
+    patched = {name for name in vars(service) if callable(getattr(type(service), name, None))}
+    assert patched == set()
+
+
+def test_eval_app_source_has_no_reach_into_product_privates():
+    """评测装配不得触私有执行器/私有任务方法（锚定回归：防影子实现回潮）。"""
+    source = Path(eval_app.__file__).read_text(encoding="utf-8")
+    assert "_executor" not in source
+    assert "_run_transcription" not in source
+
+
+def test_keep_original_namer_returns_sanitized_original_name():
+    """「保留原始文件名」adapter：返回原始 basename（防路径注入），与问诊 id 无关。"""
+    assert keep_original_namer("abc123", "imcs21-dev-0001.wav", ".wav") == "imcs21-dev-0001.wav"
+    # 防御：展示名若带路径成分，只留 basename（反斜杠归一是产品上传路径的
+    # 前置职责，进入命名策略的展示名已不含分隔符）
+    assert keep_original_namer("abc123", "../evil/x.wav", ".wav") == "x.wav"
