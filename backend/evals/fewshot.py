@@ -49,8 +49,17 @@ from typing import Any, Callable
 from app.contracts import validate_draft_payload
 from app.extraction import DRAFT_FIELD_KEYS, TranscriptSegmentWithId
 from app.extractor_factory import DEFAULT_BASE_URL
+from evals.gold import (
+    ALLERGY_AFFIRMED,
+    ALLERGY_DENIED,
+    ALLERGY_EMPTY_PAST,
+    ALLERGY_NO_MENTION,
+    GOLD_KEY_TO_FIELD,
+    allergy_reference,
+    gold_is_empty,
+    normalize_text,
+)
 from evals.output import dump_json
-from evals.score import EMPTY_GOLD_TEXTS, GOLD_KEY_TO_FIELD, analyze_allergy, normalize_text
 
 #: 样例 ID 前缀（与 evals.sample 的 imcs21-dev 前缀口径对应）。
 EXAMPLE_ID_PREFIX = "imcs21-train"
@@ -120,28 +129,31 @@ def _anchor_segment_ids(field_norm: str, segment_norms: list[str]) -> list[int]:
 
 
 def _gold_field_value(gold_text: object, segment_norms: list[str]) -> dict | None:
-    """金标字段文本 → 样例字段值；空表述→null，零重叠→null（无从锚定）。"""
+    """金标字段文本 → 样例字段值；空表述→null，零重叠→null（无从锚定）。
+
+    空金标口径经金标内核 gold_is_empty 判定（与评分两口径同源）。
+    """
     text = str(gold_text).strip() if isinstance(gold_text, str) else ""
-    norm = normalize_text(text)
-    if not text or norm in EMPTY_GOLD_TEXTS:
+    if gold_is_empty(text):
         return None
-    anchors = _anchor_segment_ids(norm, segment_norms)
+    anchors = _anchor_segment_ids(normalize_text(text), segment_norms)
     if not anchors:
         return None
     return {"text": text, "anchor_segment_ids": anchors}
 
 
 def _allergy_field_value(past_history_text: object, segment_norms: list[str]) -> tuple[dict | None, str]:
-    """既往史 → 过敏史样例值（沿用 v1 的 analyze_allergy 拆分口径）。"""
+    """既往史 → 过敏史样例值（经金标内核 allergy_reference 四态拆分，与评分同源）。"""
     past = str(past_history_text).strip() if isinstance(past_history_text, str) else ""
-    if not past or normalize_text(past) in EMPTY_GOLD_TEXTS:
+    reference = allergy_reference(past)
+    state = reference["state"]
+    if state == ALLERGY_EMPTY_PAST:
         return None, "既往史空"
-    reference = analyze_allergy(past)
-    if reference["mode"] == "denied":
-        return None, "否认过敏"
-    if reference["mode"] is None:
+    if state == ALLERGY_NO_MENTION:
         return None, "无过敏表述"
-    allergens = reference["allergens"]
+    if state == ALLERGY_DENIED:
+        return None, "否认过敏"
+    allergens = reference["allergens"]  # ALLERGY_AFFIRMED：肯定过敏
     if not allergens:
         return None, "肯定过敏但未提取到过敏原"
     value = _gold_field_value("对" + "、".join(allergens) + "过敏", segment_norms)
@@ -172,8 +184,7 @@ def build_example(record: dict, example_id: str) -> tuple[FewShotExample, dict]:
         gold_text = report.get(gold_key)
         value = _gold_field_value(gold_text, segment_norms)
         draft[field_key] = value
-        if value is None and isinstance(gold_text, str) and gold_text.strip() \
-                and normalize_text(gold_text) not in EMPTY_GOLD_TEXTS:
+        if value is None and isinstance(gold_text, str) and not gold_is_empty(gold_text):
             unanchored.append(field_key)  # 金标非空但转写零重叠：无从锚定，降 null
 
     draft["physical_examination"] = None  # gold 无查体字段
