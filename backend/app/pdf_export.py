@@ -25,22 +25,15 @@ from reportlab.pdfbase.pdfmetrics import registerFontFamily
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer
 
+from app.contracts import draft_field_labels
 from app.extraction import DRAFT_FIELD_KEYS
 
 #: 机构名占位（单诊所试点，尚未接入机构配置）。
 ORG_PLACEHOLDER = "××诊所"
 
-#: 8 字段键 → 中文名（顺序即 DRAFT_FIELD_KEYS，门(急)诊病历标准顺序）。
-FIELD_LABELS: dict[str, str] = {
-    "chief_complaint": "主诉",
-    "present_illness": "现病史",
-    "past_history": "既往史",
-    "allergy_history": "过敏史",
-    "physical_examination": "查体",
-    "auxiliary_examination": "辅助检查",
-    "diagnosis": "诊断",
-    "treatment_plan": "处理意见",
-}
+#: 8 字段键 → 中文名（顺序即 DRAFT_FIELD_KEYS，门(急)诊病历标准顺序）：
+#: 契约 schema 字段 description 派生（ADR-0008 唯一源），不手抄映射。
+FIELD_LABELS: dict[str, str] = draft_field_labels()
 
 #: 常规/加粗字体候选（路径, ttc 子字体索引；ttf 为 None），按序取第一个存在的。
 _FONT_DIRS = (

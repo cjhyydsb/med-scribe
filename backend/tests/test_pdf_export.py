@@ -46,6 +46,19 @@ def pdf_text(body: bytes) -> str:
     return "".join(page.extract_text() for page in PdfReader(io.BytesIO(body)).pages)
 
 
+def test_pdf_field_labels_share_contract_source():
+    """PDF 字段中文名与契约同源（ADR-0008 唯一源）。
+
+    相等性守卫：schema description 变更后任何重新手抄/滞后的映射都会在此分叉报警
+    （不用 identity 断言——contracts 的 lru_cache 可被其他测试 cache_clear，
+    返回对象不保证是同一个）。
+    """
+    import app.pdf_export as pdf_export
+    from app.contracts import draft_field_labels
+
+    assert pdf_export.FIELD_LABELS == draft_field_labels()
+
+
 def test_export_after_finalize_returns_valid_pdf(make_client):
     with make_client() as client:
         cid = finalize_with_patient(client)
