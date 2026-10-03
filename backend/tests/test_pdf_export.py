@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 
+from pathlib import Path
 from urllib.parse import quote
 
 from pypdf import PdfReader
@@ -57,6 +58,80 @@ def test_pdf_field_labels_share_contract_source():
     from app.contracts import draft_field_labels
 
     assert pdf_export.FIELD_LABELS == draft_field_labels()
+
+
+def _minimal_finalized_record() -> dict:
+    """绕过 HTTP 栈直接渲染 PDF 用的最小定稿问诊详情。"""
+    return {
+        "patient": {"name": "李四", "gender": "女", "age": "41"},
+        "final": {"chief_complaint": {"text": "发烧3天"}},
+        "created_at": "2026-10-03T08:00:00+00:00",
+        "audio_file_name": "问诊.wav",
+    }
+
+
+def test_render_pdf_direct_discovers_local_cjk_font():
+    """字体发现直测主缝：不进 HTTP 栈直接渲染一份最小定稿问诊。
+
+    开发档 Linux 的真实路径：系统 Noto CJK 常为 CFF 轮廓（ReportLab 不能
+    内嵌），发现层须跳过注册失败的候选继续找；落到的候选若缺拉丁字形
+    （Droid Sans Fallback 只有 CJK），数字/英文按字符改走拉丁伴随字体，
+    病历中的年龄与"发烧3天"类内容不得变成缺字。
+    """
+    from app.pdf_export import render_medical_record_pdf
+
+    body = render_medical_record_pdf(_minimal_finalized_record())
+    assert body[:5] == b"%PDF-"
+    text = pdf_text(body)
+    assert "李四" in text  # 中文走发现到的中文字体
+    assert "对话未提及" in text
+    assert "发烧3天" in text  # 数字与中文混排
+    assert "41" in text  # 患者年龄数字
+    assert "××诊所" in text  # 页眉占位（× 不在中文字体字形覆盖内）
+
+
+def test_font_candidates_dual_platform_contract():
+    """守卫：候选表双档契约——Windows 候选与优先序不变（部署档），
+    Linux 覆盖 Noto Sans CJK / 文泉驿 / Droid Fallback 三族且序为
+    Noto → 文泉驿 → Droid（开发档）。"""
+    import app.pdf_export as pdf_export
+
+    # 部署档 Windows 前缀原样（优先序：微软雅黑→宋体→黑体→等线）
+    assert pdf_export.REGULAR_CANDIDATES[:4] == (
+        ("msyh.ttc", 0),  # 微软雅黑
+        ("simsun.ttc", 0),  # 宋体
+        ("simhei.ttf", None),  # 黑体
+        ("Deng.ttf", None),  # 等线
+    )
+    assert pdf_export.BOLD_CANDIDATES[:2] == (
+        ("msyhbd.ttc", 0),  # 微软雅黑粗体
+        ("simhei.ttf", None),  # 黑体（无粗体时用黑体代替）
+    )
+    # 开发档 Linux：三族都有候选，且族间优先序 Noto → 文泉驿 → Droid
+    linux_names = [name for name, _ in pdf_export.REGULAR_CANDIDATES[4:]]
+
+    def first_index(prefix: str) -> int:
+        positions = [
+            i for i, name in enumerate(linux_names) if name.lower().startswith(prefix)
+        ]
+        assert positions, f"Linux 候选缺 {prefix} 族"
+        return min(positions)
+
+    assert first_index("noto") < first_index("wqy") < first_index("droid")
+
+
+def test_no_font_files_vendored_in_repo():
+    """守卫：不向仓库内置任何字体文件——双档都从本机系统字体发现（离线部署），
+    仓库里出现 .ttf/.ttc/.otf 即为违规。"""
+    repo_root = Path(__file__).resolve().parents[2]
+    skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache"}
+    vendored = [
+        str(path.relative_to(repo_root))
+        for path in repo_root.rglob("*")
+        if path.suffix.lower() in {".ttf", ".ttc", ".otf"}
+        and not (skip_dirs & set(path.relative_to(repo_root).parts))
+    ]
+    assert vendored == []
 
 
 def test_export_after_finalize_returns_valid_pdf(make_client):
