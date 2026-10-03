@@ -4,8 +4,9 @@
 <stem>.json，占位音频命名为 <stem>.<ext> 上传，本转写器挂产品 Transcriber
 端口，按收到的音频路径 stem 查剧本并返回 TranscriptSegment 列表。
 
-产品服务会把上传音频改名为 <问诊id>.<ext>（防路径注入），因此走 HTTP
-上传的评测请用 evals.eval_app.create_eval_app 装配（保留原始文件名）。
+产品上传路径默认把上传音频改名为 <问诊id>.<ext>（防路径注入），因此走
+HTTP 上传的评测请用 evals.eval_app.create_eval_app 装配（注入「保留原始
+文件名」命名策略，音频按 stem 落盘供本转写器查剧本）。
 """
 
 from __future__ import annotations

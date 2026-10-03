@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi import UploadFile
 
-from app.audio import save_audio
+from app.audio import AudioNamer, consultation_id_namer, save_audio
 from app.config import AppConfig
 from app.consultation import ConsultationStatus
 from app.contracts import validate_draft_payload
@@ -30,11 +30,19 @@ def _normalize_optional(value: str | None) -> str | None:
 class ConsultationService:
     """问诊应用服务：上传建档、异步调度转写与抽取任务、查询。"""
 
-    def __init__(self, config: AppConfig, db: Database, transcriber: Transcriber, extractor: Extractor) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        db: Database,
+        transcriber: Transcriber,
+        extractor: Extractor,
+        audio_namer: AudioNamer = consultation_id_namer,
+    ) -> None:
         self._config = config
         self._db = db
         self._transcriber = transcriber
         self._extractor = extractor
+        self._audio_namer = audio_namer
         self._executor = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="transcribe"
         )
@@ -43,10 +51,15 @@ class ConsultationService:
         self._executor.shutdown(wait=True)
 
     def create_from_upload(self, file: UploadFile) -> dict:
-        """校验音频、落盘、创建 pending 问诊并异步提交转写任务。"""
+        """校验音频、落盘、创建 pending 问诊并异步提交转写任务。
+
+        落盘文件名由命名策略给出（默认 <问诊id>.<ext>；构造时可注入）。
+        """
         display_name = file.filename.replace("\\", "/").split("/")[-1]
         consultation_id = uuid.uuid4().hex
-        audio_path = save_audio(self._config.audio_dir, consultation_id, display_name, file)
+        audio_path = save_audio(
+            self._config.audio_dir, consultation_id, display_name, file, namer=self._audio_namer
+        )
         record = self._db.insert_consultation(
             consultation_id=consultation_id,
             audio_file_name=display_name,
