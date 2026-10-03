@@ -19,7 +19,9 @@
 分层设计（spec #26 Implementation Decisions，勿偏离）：
 
 - v1 确定层逐字节复用：import 并调用 evals.score.score_run，score.py 判定逻辑零改动。
-  null 纪律（gold 空/null 语义、过敏史拆分、查体规则）全部沿用 v1 判定结果。
+  null 纪律（gold 空/null 语义、过敏史拆分、查体规则）全部沿用 v1 判定结果；判定条目
+  派生与两口径汇总消费金标内核 evals.gold（空金标口径/过敏史拆分/聚合骨架的单一源，
+  票 #36），不在本层二次编码。
 - 判定层（本模块 SemanticJudge）：本地模型语义判定，单次调用覆盖一个样本的全部
   「模型非空」字段；其中只有六个 gold 映射字段的**双非空**条目（gold 非空且模型非空）
   采用判定层档位（命中/部分/错）为权威语义档，实体集与匹配对证据也只从这些条目汇总；
@@ -79,19 +81,26 @@ from evals._judge_client import (
     pad_prompt,
     parse_fields_response,
 )
-from evals.output import dump_json, md_cell
-from evals.run_dir import FIELD_LABELS, RunDir
-from evals.score import (
-    EMPTY_GOLD_TEXTS,
+from evals.gold import (
+    ALLERGY_AFFIRMED,
+    ALLERGY_DENIED,
     GOLD_KEY_TO_FIELD,
     VERDICT_HIT,
     VERDICT_MISS,
     VERDICT_PARTIAL,
     VERDICT_SKIP,
-    analyze_allergy,
+    VERDICTS,
+    allergy_reference,
+    empty_verdict_counts,
+    gold_is_empty,
     normalize_text,
-    score_run,
+    overall_stats,
+    per_field_stats,
+    sample_totals,
 )
+from evals.output import dump_json, md_cell
+from evals.run_dir import FIELD_LABELS, RunDir
+from evals.score import score_run
 
 logger = logging.getLogger(__name__)
 
@@ -136,8 +145,6 @@ JUDGE_CACHE_FILENAME = f"{JUDGE_PROMPT_VERSION}-cache.json"
 #: 尾部的 pad_prompt 调用（连同 _judge_client 的常量与函数）即可。
 JUDGE_PROMPT_CHAR_FLOOR = _judge_client.PROMPT_CHAR_FLOOR
 _JUDGE_PAD_LINE = _judge_client.PAD_LINE
-
-_VERDICT_ORDER = (VERDICT_HIT, VERDICT_PARTIAL, VERDICT_MISS, VERDICT_SKIP)
 
 
 class JudgeResponseError(ValueError):
@@ -469,13 +476,15 @@ class SemanticJudge:
 
 # ---- 判定条目派生：哪些字段进判定调用、哪些档位采用判定层结果 ----
 # （初稿字段值 → 非空文本的 field_text 已升为共享底座公共 API：evals._judge_client，
-#  与核验层 verify_gate 共用，原 _field_text 私有名删尽。）
+#  与核验层 verify_gate 共用，原 _field_text 私有名删尽。空金标口径与过敏史拆分
+#  经金标内核 evals.gold（gold_is_empty / allergy_reference），不在本层二次编码。）
 
 
 def build_judge_items(product: dict) -> tuple[list[dict], set[str]]:
     """逐样本产物 → (判定条目列表, 权威档位字段键集合)。
 
-    条目 = 全部「模型非空」字段；gold_text 为 None 表示金标期望该字段为空。
+    条目 = 全部「模型非空」字段；gold_text 为 None 表示金标期望该字段为空
+    （空金标三态与过敏史参照均取自 evals.gold 内核，与 v1/检索样例同源）。
     权威档位集合 = 六个 gold 映射字段的双非空条目（其余条目只获依据/严重度评定）。
     """
     draft = product.get("draft") or {}
@@ -484,7 +493,7 @@ def build_judge_items(product: dict) -> tuple[list[dict], set[str]]:
     authoritative: set[str] = set()
     for gold_key, field_key in GOLD_KEY_TO_FIELD.items():
         gold_text = report.get(gold_key)
-        gold_empty = gold_text is None or normalize_text(gold_text) in EMPTY_GOLD_TEXTS
+        gold_empty = gold_is_empty(gold_text)
         model_text = field_text(draft.get(field_key))
         if model_text is None:
             continue
@@ -502,21 +511,19 @@ def build_judge_items(product: dict) -> tuple[list[dict], set[str]]:
                       "model_text": pe_text})
 
     allergy_text = field_text(draft.get("allergy_history"))
-    past = report.get("既往史")
-    if allergy_text is not None and past is not None \
-            and normalize_text(past) not in EMPTY_GOLD_TEXTS:
-        reference = analyze_allergy(past)  # 过敏史拆分沿用 v1 的确定判参照
-        if reference["mode"] == "denied":  # 期望空 → 只评依据/严重度（v1 已计编造）
+    if allergy_text is not None:
+        reference = allergy_reference(report.get("既往史"))  # 内核四态参照
+        if reference["state"] == ALLERGY_DENIED:  # 期望空 → 只评依据/严重度（v1 已计编造）
             items.append({"field_key": "allergy_history", "gold_text": None,
                           "model_text": allergy_text})
-        elif reference["mode"] == "affirmed":  # 档位沿用 v1 过敏原判定，附拆分上下文
+        elif reference["state"] == ALLERGY_AFFIRMED:  # 档位沿用 v1 过敏原判定，附拆分上下文
             allergens = "、".join(reference["allergens"]) or "（未提取到具体过敏原）"
             items.append({
                 "field_key": "allergy_history",
                 "gold_text": f"（gold 既往史拆分：肯定过敏；过敏原：{allergens}）",
                 "model_text": allergy_text,
             })
-        # mode 为 None（既往史无过敏表述）→ v1 判不评：不进判定调用
+        # 其余两态（既往史为空 / 无过敏表述）→ v1 判不评：不进判定调用
     return items, authoritative
 
 
@@ -716,7 +723,7 @@ def _build_v2_sample(
         "skip_reason": v1_sample["skip_reason"],
         "judge_degraded": degraded_reason,
         "judge_merged": merged,
-        "counts": {verdict: 0 for verdict in _VERDICT_ORDER},
+        "counts": empty_verdict_counts(),
         "fields": [],
     }
     if not v1_sample["scored"]:
@@ -779,39 +786,20 @@ def _hallucination_entry(
     return None
 
 
-def _semantic_field_stats(rows: list[dict], field_key: str) -> dict:
-    counts = {
-        verdict: sum(1 for f in rows if f["verdict"] == verdict)
-        for verdict in _VERDICT_ORDER
-    }
-    valid = counts[VERDICT_HIT] + counts[VERDICT_PARTIAL] + counts[VERDICT_MISS]
-    return {
-        "label": FIELD_LABELS[field_key],
-        "counts": counts,
-        "valid": valid,
-        "hit_rate": round(counts[VERDICT_HIT] / valid, 4) if valid else None,
-        "hit_partial_rate": (
-            round((counts[VERDICT_HIT] + counts[VERDICT_PARTIAL]) / valid, 4)
-            if valid else None
-        ),
-        "judge_verdict_count": sum(1 for f in rows if f["verdict_source"] == "judge"),
-    }
+def _judge_verdict_count(rows: list[dict]) -> dict:
+    """v2 字段附加统计：采用判定层档位的条目数，并入聚合骨架尾部。"""
+    return {"judge_verdict_count": sum(1 for f in rows if f["verdict_source"] == "judge")}
 
 
 def _summarize(samples_v2: list[dict], v1: dict) -> dict:
-    """三类口径并列汇总：语义（主）/ 实体（佐证）/ 字符（v1 严格，直接引用）。"""
+    """三类口径并列汇总：语义（主）/ 实体（佐证）/ 字符（v1 严格，直接引用）。
+
+    skip 原因 / 样本小计 / 字段统计三段与全局口径经金标内核聚合骨架
+    （evals.gold，两口径共用）；本函数只组装 v2 特有段（null 预测类别 /
+    实体 micro-F1 / 幻觉条目 / v1 严格口径引用）。
+    """
     scored = [s for s in samples_v2 if s["scored"]]
-    per_field = {
-        field_key: _semantic_field_stats(
-            [f for s in scored for f in s["fields"] if f["field_key"] == field_key],
-            field_key,
-        )
-        for field_key in DRAFT_FIELD_KEYS
-    }
-    total_counts = {
-        verdict: sum(s["counts"][verdict] for s in scored) for verdict in _VERDICT_ORDER
-    }
-    valid = total_counts[VERDICT_HIT] + total_counts[VERDICT_PARTIAL] + total_counts[VERDICT_MISS]
+    per_field = per_field_stats(scored, extra=_judge_verdict_count)
 
     # null 预测独立评分类别（模型空文本字段的归类，不与文本比对混计）
     all_fields = [f for s in scored for f in s["fields"]]
@@ -883,25 +871,9 @@ def _summarize(samples_v2: list[dict], v1: dict) -> dict:
     }
 
     v1_overall = v1["summary"]["overall"]
-    skip_reasons: dict[str, int] = {}
-    for sample in [s for s in samples_v2 if not s["scored"]]:
-        skip_reasons[sample["skip_reason"]] = skip_reasons.get(sample["skip_reason"], 0) + 1
     return {
-        "sample_totals": {
-            "total": len(samples_v2),
-            "scored": len(scored),
-            "skipped": len(samples_v2) - len(scored),
-            "skip_reasons": skip_reasons,
-        },
-        "semantic": {
-            "counts": total_counts,
-            "valid": valid,
-            "hit_rate": round(total_counts[VERDICT_HIT] / valid, 4) if valid else None,
-            "hit_partial_rate": (
-                round((total_counts[VERDICT_HIT] + total_counts[VERDICT_PARTIAL]) / valid, 4)
-                if valid else None
-            ),
-        },
+        "sample_totals": sample_totals(samples_v2),
+        "semantic": overall_stats(scored),
         "per_field": per_field,
         "null_category": null_category,
         "entity": entity,

@@ -40,38 +40,51 @@
 文本归一化：全角→半角、英文小写、去空白与标点符号、中文数字（一~九/两/零/〇）
 → 阿拉伯数字（「十」→ 10，两位以上组合数字不换算，可能低估覆盖度，人工改判兜底）。
 
+金标语义内核（evals.gold，票 #36）：文本归一化、空金标口径、金标键映射、过敏史
+拆分与两口径共用的聚合骨架的唯一源——本模块判定与汇总消费该内核，不再自带实现；
+语义评分（evals.score_semantic）与检索样例构建（evals.fewshot）共用同一来源。
+留守本模块：字符重合度内核（贪心 LCS 切块与阈值）、第一口径判定规则、渲染与 CLI
+（CLI 为薄壳：装配内核判定 → 渲染 → 写产物，无独立业务逻辑）。
+
 幂等：score_run 是 run 目录既有文件的纯函数，产物不含时间戳，重复运行逐字节一致。
 """
 
 from __future__ import annotations
 
 import argparse
-import re
 from pathlib import Path
 
 from app.extraction import DRAFT_FIELD_KEYS
+from evals.gold import (
+    ALLERGY_DENIED,
+    ALLERGY_EMPTY_PAST,
+    ALLERGY_KEYWORD,
+    ALLERGY_NO_MENTION,
+    EMPTY_GOLD_TEXTS,
+    FIELD_TO_GOLD_KEY,
+    GOLD_KEY_TO_FIELD,
+    GOLD_MISSING,
+    GOLD_NONEMPTY,
+    VERDICT_HIT,
+    VERDICT_MISS,
+    VERDICT_PARTIAL,
+    VERDICT_SKIP,
+    VERDICTS,
+    allergy_reference,
+    analyze_allergy,
+    empty_verdict_counts,
+    gold_state,
+    normalize_text,
+    overall_stats,
+    per_field_stats,
+    sample_totals,
+)
 from evals.output import dump_json, md_cell
 from evals.run_dir import FIELD_LABELS, RunDir
 
-#: gold 报告中文键 → 初稿字段键（六字段自动比对映射）。
-GOLD_KEY_TO_FIELD: dict[str, str] = {
-    "主诉": "chief_complaint",
-    "现病史": "present_illness",
-    "既往史": "past_history",
-    "辅助检查": "auxiliary_examination",
-    "诊断": "diagnosis",
-    "建议": "treatment_plan",
-}
-
-#: 反向映射：初稿字段键 → gold 中文键（查体/过敏史不在其中，走特殊规则）。
-_FIELD_TO_GOLD_KEY = {v: k for k, v in GOLD_KEY_TO_FIELD.items()}
-
-# ---- 判定档位 ----
-VERDICT_HIT = "命中"
-VERDICT_PARTIAL = "部分"
-VERDICT_MISS = "错"
-VERDICT_SKIP = "不评"
-_VERDICTS = (VERDICT_HIT, VERDICT_PARTIAL, VERDICT_MISS, VERDICT_SKIP)
+# 金标语义与聚合骨架的唯一源在 evals.gold（票 #36）：GOLD_KEY_TO_FIELD /
+# EMPTY_GOLD_TEXTS / VERDICT_* / normalize_text / analyze_allergy 经此重导出，
+# 历史 import 路径（from evals.score import ...）继续可用；消费方应直取 gold。
 
 # ---- 阈值（写死；scores.json 的 rules 节与 scores.md 口径节与此同源） ----
 #: gold 覆盖度 ≥ 0.60 且模型精确度 ≥ 0.30 → 命中。
@@ -84,51 +97,6 @@ HIT_PRECISION_MIN = 0.30
 CHUNK_MIN_CHARS = 2
 #: 重叠块数上限（防御性；正常医疗字段文本远达不到）。
 MAX_CHUNKS = 64
-
-#: gold 归一化后与「空」等价的全集：整字段无实质内容 → 模型应 null。
-EMPTY_GOLD_TEXTS = frozenset(
-    {"无", "暂无", "未见", "未做", "未查", "无特殊", "正常", "-", "/", ""}
-)
-
-# ---- 文本归一化 ----
-_FULLWIDTH_MAP = {
-    ord(full): ord(half)
-    for full, half in zip(
-        "０１２３４５６７８９"
-        "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ"
-        "ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ",
-        "0123456789"
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        "abcdefghijklmnopqrstuvwxyz",
-    )
-}
-#: 单字中文数字映射；「十」按 10 处理（两位以上组合数字不换算，见模块 docstring）。
-_CN_DIGIT_MAP = str.maketrans(
-    {"一": "1", "二": "2", "三": "3", "四": "4", "五": "5", "六": "6", "七": "7",
-     "八": "8", "九": "9", "两": "2", "零": "0", "〇": "0", "十": "10"}
-)
-_PUNCT_RE = re.compile(
-    r"[\s\u3000，。；：、！？—…·‘’“”「」『』（）《》【】〈〉"
-    r".,;:!?\"'()\[\]{}<>|/\\~\-_=+*&^%$#@`]+"
-)
-
-# ---- 过敏史拆分 ----
-_ALLERGY_KEYWORD = "过敏"
-#: 前置否认：「否认/无/未有/未见/没有/不」+ ≤6 个非标点字 + 行尾（紧邻「过敏」）。
-_ALLERGY_NEG_BEFORE_RE = re.compile(r"(?:否认|无|未有|未见|没有|不)[^，。；：、,;]{0,6}$")
-#: 后置否认：「过敏史无 / 过敏史否认」类（必须带「史」，避免「过敏，无皮疹」误判）。
-_ALLERGY_NEG_AFTER_RE = re.compile(r"史(?:否认|无|未见|没有)")
-#: 过敏原提取：「过敏」前 ≤4 字，剥掉连接词/副词前缀。
-_ALLERGEN_CONTEXT = 4
-_ALLERGEN_PREFIX_RE = re.compile(r"^(?:疑似|既往|对|有|曾|和|与|及|的|患|伴)+")
-
-
-def normalize_text(text: str | None) -> str:
-    """评分归一化：全角→半角、小写、中文数字→阿拉伯数字、去空白与标点符号。"""
-    if not text:
-        return ""
-    halfwidth = text.translate(_FULLWIDTH_MAP).lower()
-    return _PUNCT_RE.sub("", halfwidth.translate(_CN_DIGIT_MAP))
 
 
 def _longest_common_run(a: str, b: str) -> tuple[int, int, int] | None:
@@ -176,48 +144,6 @@ def overlap_analysis(gold_norm: str, model_norm: str) -> dict:
         "overlap_chunks": chunks,
         "coverage": round(covered_gold / len(gold_norm), 4) if gold_norm else 1.0,
         "precision": round(covered_model / len(model_norm), 4) if model_norm else 1.0,
-    }
-
-
-def analyze_allergy(past_history_text: str | None) -> dict:
-    """从 gold 既往史拆分过敏史参照：denied（应 null）/ affirmed（应含过敏原）/ None。
-
-    过敏原 = 肯定表述中「过敏」前 ≤4 字剥连接词（如「对青霉素过敏」→ 青霉素）。
-    肯定表述但过敏原提取失败（前缀全是连接词等）时仍返回 affirmed（allergens 为空），
-    由评分侧按「模型仅提及过敏 = 部分」降档处理，不静默降为「不评」。
-    同时含否认与肯定表述时以肯定为准（宁可多报待人工复核，不吞过敏原）。
-    """
-    text = normalize_text(past_history_text)
-    allergens: list[str] = []
-    negation_evidence: list[str] = []
-    affirm_evidence: list[str] = []
-    start = 0
-    while True:
-        idx = text.find(_ALLERGY_KEYWORD, start)
-        if idx < 0:
-            break
-        start = idx + len(_ALLERGY_KEYWORD)
-        before = text[max(0, idx - 8) : idx]
-        after = text[idx + len(_ALLERGY_KEYWORD) : idx + len(_ALLERGY_KEYWORD) + 4]
-        if _ALLERGY_NEG_BEFORE_RE.search(before) or _ALLERGY_NEG_AFTER_RE.match(after):
-            negation_evidence.append(text[max(0, idx - 8) : idx + 6])
-            continue
-        allergen = _ALLERGEN_PREFIX_RE.sub("", text[max(0, idx - _ALLERGEN_CONTEXT) : idx])
-        if allergen:
-            allergens.append(allergen)
-        affirm_evidence.append(text[max(0, idx - 6) : idx + 6])
-    if affirm_evidence:
-        # 肯定表述即 affirmed（含正则未提取到过敏原的情形，评分侧按「仅提及过敏=部分」降档）
-        mode = "affirmed"
-    elif negation_evidence:
-        mode = "denied"
-    else:
-        mode = None
-    return {
-        "mode": mode,
-        "allergens": allergens,
-        "negation_evidence": negation_evidence,
-        "affirm_evidence": affirm_evidence,
     }
 
 
@@ -275,13 +201,17 @@ def _verdict_from_analysis(analysis: dict) -> tuple[str, str]:
 
 
 def _score_text_field(field_key: str, model_value: dict | None, gold_text: str | None) -> dict:
-    """通用字段评分：gold 空 → null 语义；双非空 → 三档文本比对。"""
+    """通用字段评分：gold 空 → null 语义；双非空 → 三档文本比对。
+
+    空金标口径经金标内核 gold_state 三态判定（缺键/null 与空表述的区分只用于
+    规则说明溯源，判定语义同为「期望模型 null」）。
+    """
     gold_norm = normalize_text(gold_text)
-    gold_missing = gold_text is None
-    gold_empty = gold_missing or gold_norm in EMPTY_GOLD_TEXTS
+    state = gold_state(gold_text)
+    gold_empty = state != GOLD_NONEMPTY
     model_text, model_norm = _model_texts(model_value)
     model_empty = model_text is None or model_norm == ""
-    empty_prefix = "gold缺省" if gold_missing else "gold空表述"
+    empty_prefix = "gold缺省" if state == GOLD_MISSING else "gold空表述"
 
     if gold_empty:
         if model_empty:
@@ -310,23 +240,23 @@ def _score_text_field(field_key: str, model_value: dict | None, gold_text: str |
 
 
 def _score_allergy_field(model_value: dict | None, past_gold_text: str | None) -> dict:
-    """过敏史评分：从 gold 既往史拆分参照（否认→应 null；肯定→应含过敏原）。"""
+    """过敏史评分：经金标内核 allergy_reference 拆分参照（否认→应 null；肯定→应含过敏原）。"""
     model_text, model_norm = _model_texts(model_value)
     model_empty = model_text is None or model_norm == ""
-    past_norm = normalize_text(past_gold_text)
+    reference = allergy_reference(past_gold_text)
+    state = reference["state"]
 
-    if past_gold_text is None or past_norm in EMPTY_GOLD_TEXTS:
+    if state == ALLERGY_EMPTY_PAST:
         return _field_result(
             "allergy_history", VERDICT_SKIP, "过敏史·既往史为空（不评）",
             gold_text=past_gold_text, model_text=model_text,
         )
-    reference = analyze_allergy(past_gold_text)
-    if reference["mode"] is None:
+    if state == ALLERGY_NO_MENTION:
         return _field_result(
             "allergy_history", VERDICT_SKIP, "过敏史·既往史无过敏表述（不评）",
             gold_text=past_gold_text, model_text=model_text,
         )
-    if reference["mode"] == "denied":
+    if state == ALLERGY_DENIED:
         if model_empty:
             return _field_result(
                 "allergy_history", VERDICT_HIT, "过敏史·既往史否认过敏·null正确",
@@ -337,7 +267,7 @@ def _score_allergy_field(model_value: dict | None, past_gold_text: str | None) -
             gold_text=past_gold_text, model_text=model_text, fabricated=True,
         )
 
-    # gold 肯定过敏：模型应非空且文本含过敏原
+    # gold 肯定过敏（ALLERGY_AFFIRMED）：模型应非空且文本含过敏原
     allergens = reference["allergens"]
     if model_empty:
         return _field_result(
@@ -352,7 +282,7 @@ def _score_allergy_field(model_value: dict | None, past_gold_text: str | None) -
             gold_text=past_gold_text, model_text=model_text,
             allergens=allergens, matched_allergens=matched,
         )
-    if not allergens and _ALLERGY_KEYWORD in model_norm:
+    if not allergens and ALLERGY_KEYWORD in model_norm:
         return _field_result(
             "allergy_history", VERDICT_PARTIAL,
             "过敏史·gold肯定过敏但未提取到过敏原·模型仅提及过敏（部分）",
@@ -366,7 +296,7 @@ def _score_allergy_field(model_value: dict | None, past_gold_text: str | None) -
             gold_text=past_gold_text, model_text=model_text,
             allergens=allergens, matched_allergens=matched,
         )
-    if _ALLERGY_KEYWORD in model_norm:
+    if ALLERGY_KEYWORD in model_norm:
         return _field_result(
             "allergy_history", VERDICT_PARTIAL, "过敏史·提及过敏但未含gold过敏原",
             gold_text=past_gold_text, model_text=model_text,
@@ -387,7 +317,7 @@ def score_sample(product: dict) -> dict:
         "status": product.get("status"),
         "scored": False,
         "skip_reason": None,
-        "counts": {verdict: 0 for verdict in _VERDICTS},
+        "counts": empty_verdict_counts(),
         "fields": [],
     }
     if product.get("status") != "draft_ready" or product.get("draft") is None:
@@ -404,10 +334,10 @@ def score_sample(product: dict) -> dict:
     for field_key in DRAFT_FIELD_KEYS:
         if field_key == "allergy_history":
             fields.append(_score_allergy_field(draft.get(field_key), report.get("既往史")))
-        elif field_key in _FIELD_TO_GOLD_KEY:
+        elif field_key in FIELD_TO_GOLD_KEY:
             fields.append(
                 _score_text_field(
-                    field_key, draft.get(field_key), report.get(_FIELD_TO_GOLD_KEY[field_key])
+                    field_key, draft.get(field_key), report.get(FIELD_TO_GOLD_KEY[field_key])
                 )
             )
         else:  # physical_examination：IMCS-21 gold 无查体字段 → 走 gold 缺省规则
@@ -419,33 +349,20 @@ def score_sample(product: dict) -> dict:
     return result
 
 
-def _field_stats(rows: list[dict], field_key: str) -> dict:
-    """一组同名字段的判定结果 → 计数 + 有效评分数 + 命中率（无有效评分时为 None）。"""
-    counts = {verdict: sum(1 for f in rows if f["verdict"] == verdict) for verdict in _VERDICTS}
-    valid = counts[VERDICT_HIT] + counts[VERDICT_PARTIAL] + counts[VERDICT_MISS]
-    return {
-        "label": FIELD_LABELS[field_key],
-        "counts": counts,
-        "valid": valid,
-        "hit_rate": round(counts[VERDICT_HIT] / valid, 4) if valid else None,
-        "hit_partial_rate": (
-            round((counts[VERDICT_HIT] + counts[VERDICT_PARTIAL]) / valid, 4) if valid else None
-        ),
-        "fabricated_count": sum(1 for f in rows if f["fabricated"]),
-    }
+def _fabricated_count(rows: list[dict]) -> dict:
+    """v1 字段附加统计：编造条目数（gold 期望空而模型非空），并入聚合骨架尾部。"""
+    return {"fabricated_count": sum(1 for f in rows if f["fabricated"])}
 
 
 def summarize(samples: list[dict]) -> dict:
-    """汇总：样本总数 / 每字段命中率 / 编造条目 / 病种维度 / 全局口径。"""
-    scored = [s for s in samples if s["scored"]]
-    skipped = [s for s in samples if not s["scored"]]
+    """汇总：样本总数 / 每字段命中率 / 编造条目 / 病种维度 / 全局口径。
 
-    per_field = {
-        field_key: _field_stats(
-            [f for s in scored for f in s["fields"] if f["field_key"] == field_key], field_key
-        )
-        for field_key in DRAFT_FIELD_KEYS
-    }
+    skip 原因 / 样本小计 / 字段统计三段经金标内核聚合骨架（evals.gold，两口径
+    共用），本函数只组装 v1 特有段（编造条目明细 / 病种维度）。
+    """
+    scored = [s for s in samples if s["scored"]]
+
+    per_field = per_field_stats(scored, extra=_fabricated_count)
     fabrications = [
         {
             "sample_id": s["sample_id"],
@@ -464,41 +381,15 @@ def summarize(samples: list[dict]) -> dict:
         group = [s for s in scored if s["disease"] == disease]
         per_disease[disease] = {
             "scored_sample_count": len(group),
-            "per_field": {
-                field_key: _field_stats(
-                    [f for s in group for f in s["fields"] if f["field_key"] == field_key],
-                    field_key,
-                )
-                for field_key in DRAFT_FIELD_KEYS
-            },
+            "per_field": per_field_stats(group, extra=_fabricated_count),
         }
 
-    total_counts = {verdict: sum(s["counts"][verdict] for s in scored) for verdict in _VERDICTS}
-    valid = total_counts[VERDICT_HIT] + total_counts[VERDICT_PARTIAL] + total_counts[VERDICT_MISS]
-    skip_reasons: dict[str, int] = {}
-    for sample in skipped:
-        skip_reasons[sample["skip_reason"]] = skip_reasons.get(sample["skip_reason"], 0) + 1
     return {
-        "sample_totals": {
-            "total": len(samples),
-            "scored": len(scored),
-            "skipped": len(skipped),
-            "skip_reasons": skip_reasons,
-        },
+        "sample_totals": sample_totals(samples),
         "per_field": per_field,
         "fabrications": fabrications,
         "per_disease": per_disease,
-        "overall": {
-            "counts": total_counts,
-            "valid": valid,
-            "hit_rate": round(total_counts[VERDICT_HIT] / valid, 4) if valid else None,
-            "hit_partial_rate": (
-                round((total_counts[VERDICT_HIT] + total_counts[VERDICT_PARTIAL]) / valid, 4)
-                if valid
-                else None
-            ),
-            "fabrication_count": len(fabrications),
-        },
+        "overall": {**overall_stats(scored), "fabrication_count": len(fabrications)},
     }
 
 
