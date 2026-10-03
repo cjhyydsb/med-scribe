@@ -51,6 +51,9 @@
 
 读侧：打开既有目录 / 按清单迭代 / 读逐样本产物 / 三种派生视图经 evals.run_dir
 （票 #33，四个读方——评分、语义评分、核验门、报告渲染——同一缝）。
+写侧：新建 run 目录、清单条目与逐样本产物落盘同样经 evals.run_dir
+（票 #35：RunDir.create / write_product / write_manifest + new_product /
+manifest_entry——产物形状的读与写权威唯一，编排器不再内联构造）。
 """
 
 from __future__ import annotations
@@ -61,7 +64,6 @@ import json
 import os
 import time
 import wave
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -72,24 +74,23 @@ from app.config import AppConfig
 from app.extraction import DRAFT_FIELD_KEYS, Extractor, TranscriptSegmentWithId
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL, build_extractor
 from evals.eval_app import create_eval_app
-from evals.output import dump_json, md_cell, sanitize_tag
-from evals.run_dir import FIELD_LABELS, RunDir, build_fabrication_check, check_contract
-# 产物读侧与派生视图的唯一源在 evals.run_dir（票 #33）：FIELD_LABELS /
-# check_contract / build_fabrication_check 经此重导出，历史 import 路径
-# （from evals.run import ...）继续可用；读方（评分/核验门/报告渲染）应直取 run_dir。
+from evals.output import md_cell, sanitize_tag
+from evals.run_dir import (
+    FIELD_LABELS,
+    RunDir,
+    RunMeta,
+    anchor_stats_view,
+    build_fabrication_check,
+    check_contract,
+    new_product,
+)
+# 产物形状知识的唯一源在 evals.run_dir（票 #33 读侧 + #35 写侧）：FIELD_LABELS /
+# check_contract / build_fabrication_check / RunMeta 经此重导出，历史 import
+# 路径（from evals.run import ...）继续可用；读方（评分/核验门/报告渲染）与
+# 写方（本编排器）各自直取 run_dir——清单条目与逐样本产物不再内联构造。
 
 #: 终态集合：draft_ready（初稿就绪）或 failed（转写/抽取任一环节失败）。
 _TERMINAL_STATUSES = frozenset({"draft_ready", "failed"})
-
-
-@dataclass(frozen=True)
-class RunMeta:
-    """一次跑批的标识与抽取配置（写入 run.json 与逐样本产物）。"""
-
-    run_id: str
-    impl: str  # fake | ollama
-    model: str | None
-    base_url: str | None
 
 
 class TimingExtractor:
@@ -189,28 +190,15 @@ def run_sample(
     if fewshot is not None:
         fewshot.reset()
     counters_before = _counter_snapshot(timing) if timing is not None else None
-    product: dict = {
-        "sample_id": sample_id,
-        "source_id": script.get("source_id"),
-        "disease": script.get("disease"),
-        "run_id": run_meta.run_id,
-        "impl": run_meta.impl,
-        "model": run_meta.model,
-        "base_url": run_meta.base_url,
-        "consultation_id": None,
-        "status": None,
-        "error": None,
-        "durations_ms": {},
-        "segments": [],
-        "draft": None,
-        "contract": None,
-        "anchor_stats": None,
-        "fabrication_check": [],
-        "gold": _load_gold(gold_dir, sample_id),
-        "first_sample_walk": None,
-    }
-    if fewshot is not None:
-        product["fewshot"] = None  # 臂运行恒有该键；抽取未发生（上传失败等）保持 null
+    # 产物骨架经写侧唯一源（票 #35）：18 键序恒为 PRODUCT_KEYS，臂运行追加 fewshot
+    product = new_product(
+        run_meta,
+        sample_id=sample_id,
+        source_id=script.get("source_id"),
+        disease=script.get("disease"),
+        gold=_load_gold(gold_dir, sample_id),
+        arm=fewshot is not None,
+    )
 
     upload = client.post(
         "/api/consultations",
@@ -260,11 +248,9 @@ def run_sample(
     product["draft"] = draft
     product["contract"] = check_contract(draft, product["segments"])
     product["fabrication_check"] = build_fabrication_check(draft, product["segments"])
-    stats: dict = {
-        "segment_count": len(product["segments"]),
-        "nonempty_field_count": sum(1 for value in draft.values() if value is not None),
-        "null_field_count": sum(1 for value in draft.values() if value is None),
-    }
+    # 锚点统计基础三键经派生视图单一源产出（#35 写侧同缝）；抽取器锚点剔除
+    # 计数增量（OllamaExtractor）由写侧在视图之上并入，不进视图本身
+    stats = anchor_stats_view(draft, product["segments"])
     counters_after = _counter_snapshot(timing) if timing is not None else None
     if counters_before is not None and counters_after is not None:
         stats.update({key: after - counters_before[key] for key, after in counters_after.items()})
@@ -522,29 +508,23 @@ def run_batch(
         model=model,
         base_url=base_url,
     )
-    run_dir = Path(out_root) / meta.run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    # 写侧唯一入口（票 #35）：新建目录与清单骨架经持有者，产物与条目的构造
+    # 知识不内联在编排器（new_product / manifest_entry，唯一源 evals.run_dir）
+    holder = RunDir.create(
+        out_root,
+        meta,
+        scripts_dir=scripts_dir,
+        gold_dir=gold_dir,
+        sample_count=len(scripts),
+        fewshot=fewshot.describe() if fewshot is not None else None,
+    )
+    run_dir = holder.path
 
     timing = TimingExtractor(extractor)
     # 本次跑批独享一套数据库/音频目录（落 run 目录内，gitignored，供失败排查）
     config = AppConfig(db_path=run_dir / "eval.db", audio_dir=run_dir / "audio")
     app = create_eval_app(config, Path(scripts_dir), timing)
 
-    manifest: dict = {
-        "run_id": meta.run_id,
-        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "impl": meta.impl,
-        "model": meta.model,
-        "base_url": meta.base_url,
-        "scripts_dir": str(scripts_dir),
-        "gold_dir": str(gold_dir) if gold_dir else None,
-        "sample_count": len(scripts),
-        "samples": [],
-    }
-    if fewshot is not None:
-        manifest["fewshot"] = fewshot.describe()  # 臂配置溯源：样例库/k/条数
-
-    products: list[dict] = []
     with TestClient(app) as client:
         for index, script_path in enumerate(scripts):
             product = run_sample(
@@ -562,25 +542,12 @@ def run_batch(
                     product["first_sample_walk"] = walk_first_sample(client, product, run_dir)
                 except Exception as exc:  # noqa: BLE001 —— 首样本链路失败不拖垮整批
                     product["first_sample_walk"] = {"error": f"首样本编辑定稿导出失败：{exc}"}
-            dump_json(run_dir / f"{product['sample_id']}.json", product)
-            products.append(product)
-            manifest["samples"].append(
-                {
-                    "sample_id": product["sample_id"],
-                    "status": product["status"],
-                    "contract_valid": product["contract"]["valid"] if product["contract"] else None,
-                    "result_file": f"{product['sample_id']}.json",
-                    "pdf_file": (
-                        product["first_sample_walk"].get("pdf_file")
-                        if product["first_sample_walk"]
-                        else None
-                    ),
-                }
-            )
+            holder.write_product(product)  # 产物落盘 + 清单条目登记
 
-    dump_json(run_dir / "run.json", manifest)
-    (run_dir / "report.md").write_text(render_report(manifest, products), encoding="utf-8")
-    return manifest
+    holder.write_manifest()
+    # 报告渲染过读缝（落盘完成后经持有者读回，四读方同一缝；#35）
+    (run_dir / "report.md").write_text(render_report(holder), encoding="utf-8")
+    return holder.manifest
 
 
 def main(argv: list[str] | None = None) -> None:

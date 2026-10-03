@@ -1,4 +1,4 @@
-"""跑批产物（Run Artifacts）的读侧与派生视图：读懂一次跑批只学这一个 interface（票 #33 / spec #31）。
+"""跑批产物（Run Artifacts）的读侧、派生视图与写侧：产物形状的读与写权威唯一（票 #33 / #35 / spec #31）。
 
 四个读方——第一口径评分（evals.score）、语义评分（evals.score_semantic）、
 核验门（evals.verify_gate）、跑批报告渲染（evals.run.render_report）——全部经
@@ -6,9 +6,20 @@
 按清单顺序迭代逐样本产物；核验门对跑批编排器（evals.run）的回读 import 就此消失
 ——产物形状知识与派生视图的唯一源移到本模块。
 
-落盘格式冻结（spec #31）：不改键、不加键、不迁移历史跑批目录——本模块只读不写。
-逐样本 JSON 的完整格式说明见 evals.run 模块 docstring；PRODUCT_KEYS 为恒定键集
-（18 键 + --fewshot 臂运行追加的 fewshot 键）的单一来源，与 run_sample 实际
+写方（跑批编排器 evals.run.run_batch）同样只经本模块落盘（票 #35）：新建目录、
+清单条目与逐样本产物的构造知识不再内联在编排器——
+
+- RunMeta —— 一次跑批的标识与抽取配置（写入 run.json 与逐样本产物）
+- RunDir.create(out_root, meta, ...) —— 新建 <out_root>/<run_id> 目录并组装清单骨架
+- new_product(meta, ...) —— 逐样本产物骨架（18 键序恒为 PRODUCT_KEYS）
+- manifest_entry(product) —— 清单样本条目（5 键，由产物派生）
+- RunDir.write_product(product) —— 产物落盘 + 清单条目登记
+- RunDir.write_manifest() —— 清单落盘 run.json
+
+落盘格式冻结（spec #31）：不改键、不加键、不迁移历史跑批目录——同一输入的
+跑批在写侧收敛前后逐字节一致（backend/tests/test_eval_run.py 冻结母版回归钉
+锚定）。逐样本 JSON 的完整格式说明见 evals.run 模块 docstring；PRODUCT_KEYS
+为恒定键集（18 键 + --fewshot 臂运行追加的 fewshot 键）的单一来源，与实际
 落盘键集的相等性由 backend/tests/test_eval_run_dir.py 锚定。
 
 派生视图只产出不改写产物（核验门的降 null 是它自己对视图的消费）：
@@ -16,18 +27,19 @@
 - check_contract(draft, segments) —— 契约校验明细（schema / 锚点真实性 / null 语义）
 - build_fabrication_check(draft, segments) —— 编造核查清单（非空字段与锚点分段原文并排）
 - anchor_stats_view(draft, segments) —— 锚点统计基础三键（分段数 / 非空 / 空字段数）
-
-写侧（新建 run 目录、清单条目与产物落盘的唯一入口）是票 #35，不在本模块。
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from app.contracts import draft_field_labels, draft_validation_errors
 from app.extraction import DRAFT_FIELD_KEYS
+from evals.output import dump_json
 
 #: 运行清单文件名：跑批产物的枚举入口（run_sample 落盘的逐样本 JSON 按此枚举）。
 MANIFEST_FILENAME = "run.json"
@@ -37,9 +49,9 @@ MANIFEST_FILENAME = "run.json"
 #: 四个读方共用本单一来源（此前 run/score/score_semantic 各自定义同名常量）。
 FIELD_LABELS = draft_field_labels()
 
-#: 逐样本产物的恒定键集（形状知识单一来源）：与 evals.run.run_sample 实际落盘
-#: 键集相等性由测试锚定，写侧改键/加键先红那里。--fewshot 臂运行的产物在此之外
-#: 追加 fewshot 键。完整键语义见 evals.run 模块 docstring。
+#: 逐样本产物的恒定键集（形状知识单一来源）：new_product 产物骨架的键序恒为
+#: 本元组，与实际落盘键集的相等性由测试锚定，改键/加键先红那里。--fewshot
+#: 臂运行的产物在此之外追加 fewshot 键。完整键语义见 evals.run 模块 docstring。
 PRODUCT_KEYS = (
     "sample_id",
     "source_id",
@@ -60,6 +72,80 @@ PRODUCT_KEYS = (
     "gold",
     "first_sample_walk",
 )
+
+
+@dataclass(frozen=True)
+class RunMeta:
+    """一次跑批的标识与抽取配置（写入 run.json 与逐样本产物）。
+
+    自 evals.run 移入（票 #35：清单骨架与产物骨架同源消费；evals.run 重导出，
+    历史 import 路径 ``from evals.run import RunMeta`` 继续可用）。
+    """
+
+    run_id: str
+    impl: str  # fake | ollama
+    model: str | None
+    base_url: str | None
+
+
+def new_product(
+    meta: RunMeta,
+    *,
+    sample_id: str,
+    source_id: str | None,
+    disease: str | None,
+    gold: dict | None,
+    arm: bool = False,
+) -> dict:
+    """逐样本产物的初始骨架（键序恒为 PRODUCT_KEYS；臂运行追加 fewshot=null）。
+
+    跑批编排器不再内联构造产物 dict（票 #35）：骨架出自本函数，后续按流程
+    就地补 status/segments/draft 等值。臂运行（arm=True）恒有 fewshot 键，
+    抽取未发生（上传失败等）保持 null。
+    """
+    product: dict = {
+        "sample_id": sample_id,
+        "source_id": source_id,
+        "disease": disease,
+        "run_id": meta.run_id,
+        "impl": meta.impl,
+        "model": meta.model,
+        "base_url": meta.base_url,
+        "consultation_id": None,
+        "status": None,
+        "error": None,
+        "durations_ms": {},
+        "segments": [],
+        "draft": None,
+        "contract": None,
+        "anchor_stats": None,
+        "fabrication_check": [],
+        "gold": gold,
+        "first_sample_walk": None,
+    }
+    assert tuple(product) == PRODUCT_KEYS  # 键集与键序冻结守卫（落盘字节形态）
+    if arm:
+        product["fewshot"] = None
+    return product
+
+
+def manifest_entry(product: dict) -> dict:
+    """清单样本条目（5 键，由产物派生）：run.json 的 samples 列表逐条。
+
+    跑批编排器不再内联构造清单条目（票 #35）：登记口径（contract 有无、
+    首样本走查 PDF 有无）单一源在此。
+    """
+    return {
+        "sample_id": product["sample_id"],
+        "status": product["status"],
+        "contract_valid": product["contract"]["valid"] if product["contract"] else None,
+        "result_file": f"{product['sample_id']}.json",
+        "pdf_file": (
+            product["first_sample_walk"].get("pdf_file")
+            if product["first_sample_walk"]
+            else None
+        ),
+    }
 
 
 def check_contract(draft_payload: dict, segments: list[dict]) -> dict:
@@ -137,12 +223,13 @@ def anchor_stats_view(draft_payload: dict, segments: list[dict]) -> dict:
 
 
 class RunDir:
-    """跑批产物目录的读侧句柄：打开既有目录、按清单顺序迭代逐样本产物。
+    """跑批产物目录的读写句柄：打开既有（open）/ 新建（create）同一缝。
 
-    只读不改（新建目录与产物落盘是写侧，票 #35）。manifest 在 open 时读入；
+    manifest 在 open 时读入（create 时在内存组装、write_manifest 落盘）；
     逐样本产物在首次迭代时读入并缓存——同一实例内重复访问零重复 I/O
     （评分链路单次 I/O 的载体）。products 返回浅拷贝列表，产物 dict 为共享
-    引用：读方不得就地改写（派生视图另行产出，不改写产物）。
+    引用：读方不得就地改写（派生视图另行产出，不改写产物）；写方经
+    write_product 落盘（产物缓存随之失效，读侧按清单现状重读）。
     """
 
     def __init__(self, path: Path, manifest: dict) -> None:
@@ -162,6 +249,58 @@ class RunDir:
             )
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         return cls(run_dir, manifest)
+
+    @classmethod
+    def create(
+        cls,
+        out_root: Path,
+        meta: RunMeta,
+        *,
+        scripts_dir: Path | str,
+        gold_dir: Path | str | None = None,
+        sample_count: int,
+        fewshot: dict | None = None,
+        created_at: str | None = None,
+    ) -> "RunDir":
+        """新建 run 目录（写侧唯一入口）：<out_root>/<run_id>/ + 清单骨架。
+
+        骨架键序冻结（run_id/created_at/impl/model/base_url/scripts_dir/
+        gold_dir/sample_count/samples[+fewshot]）；created_at 缺省为当前本地
+        时区秒精度 ISO，测试夹具可显式传固定值。清单在 write_manifest 落盘，
+        逐样本产物经 write_product——本方法只建目录不写文件。
+        """
+        run_dir = Path(out_root) / meta.run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        manifest: dict = {
+            "run_id": meta.run_id,
+            "created_at": created_at
+            or datetime.now().astimezone().isoformat(timespec="seconds"),
+            "impl": meta.impl,
+            "model": meta.model,
+            "base_url": meta.base_url,
+            "scripts_dir": str(scripts_dir),
+            "gold_dir": str(gold_dir) if gold_dir else None,
+            "sample_count": sample_count,
+            "samples": [],
+        }
+        if fewshot is not None:
+            manifest["fewshot"] = fewshot  # 臂配置溯源：样例库/k/条数（describe()）
+        return cls(run_dir, manifest)
+
+    def write_product(self, product: dict) -> None:
+        """写逐样本产物并登记清单条目：<sample_id>.json 落盘 + samples 追加。
+
+        产物与条目的构造知识分别在 new_product / manifest_entry（编排器只
+        调本方法落盘）；产物缓存失效，读侧此后按清单现状重读。
+        """
+        entry = manifest_entry(product)
+        dump_json(self.path / entry["result_file"], product)
+        self.manifest.setdefault("samples", []).append(entry)
+        self._products = None
+
+    def write_manifest(self) -> None:
+        """清单落盘 run.json（dump_json 确定性形态；重复调用幂等）。"""
+        dump_json(self.path / MANIFEST_FILENAME, self.manifest)
 
     def iter_products(self) -> Iterator[dict]:
         """按清单顺序迭代逐样本产物（清单 samples 逐条 result_file）。"""

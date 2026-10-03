@@ -905,3 +905,21 @@ def test_run_batch_artifacts_byte_identical_to_frozen_format(tmp_path):
     report = re.sub(r"(?<=\| )\d+(\.\d+)?(?= \|)", "<ms>", report)
     assert report.replace(str(tmp_path), "<tmp>") == PIN_REPORT_MD
 
+
+def test_run_batch_writes_through_run_dir_no_inline_artifact_construction():
+    """#35 写侧收敛守卫：evals.run 源码不再内联构造产物 dict / 清单条目 /
+    清单骨架（形状知识唯一源在 evals.run_dir；改回内联先红这里）。"""
+    import inspect
+
+    import evals.run as run_mod
+
+    source = inspect.getsource(run_mod)
+    for inline_literal in (
+        '"first_sample_walk": None',  # 产物骨架 18 键字面量
+        '"durations_ms": {}',
+        '"contract_valid":',          # 清单样本条目
+        '"result_file":',
+        '"sample_count":',            # 清单骨架
+        '"created_at":',
+    ):
+        assert inline_literal not in source, f"evals.run 重新内联构造：{inline_literal}"

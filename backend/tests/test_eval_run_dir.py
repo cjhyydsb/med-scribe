@@ -8,6 +8,9 @@
   只产出不改写产物（输入 draft 与 segments 原样）
 - PRODUCT_KEYS —— 逐样本产物键集的单一来源（与 run_sample 实际落盘键集
   相等性锚定：落盘格式冻结，写侧改键先红这里）
+- 写侧（票 #35）—— RunDir.create 新建目录与清单骨架 / new_product 产物
+  骨架（键序=PRODUCT_KEYS）/ manifest_entry 清单条目 / write_product +
+  write_manifest 落盘；写侧产物经 RunDir.open 原样可读回（读写同一缝）
 """
 
 from __future__ import annotations
@@ -306,3 +309,135 @@ def test_render_report_reads_through_run_dir(tmp_path):
 
     rundir = RunDir.open(_run_fake_batch(tmp_path))
     assert render_report(rundir) == render_report(rundir.manifest, rundir.products)
+
+
+# ---------- 切片 5：写侧（票 #35）——新建目录 / 清单条目与逐样本产物落盘的唯一入口 ----------
+
+
+def test_create_builds_run_dir_with_frozen_manifest_skeleton(tmp_path):
+    """RunDir.create 新建 <out_root>/<run_id> 目录并组装清单骨架：键序冻结
+    （run_id/created_at/impl/model/base_url/scripts_dir/gold_dir/sample_count/samples）。"""
+    from evals.run_dir import RunMeta
+
+    meta = RunMeta(
+        run_id="run-new", impl="ollama", model="qwen3.6:35b-a3b",
+        base_url="http://127.0.0.1:11434",
+    )
+    rundir = RunDir.create(
+        tmp_path,
+        meta,
+        scripts_dir=tmp_path / "scripts",
+        gold_dir=tmp_path / "gold",
+        sample_count=3,
+        created_at="2026-10-03T12:00:00+08:00",
+    )
+    assert rundir.path == tmp_path / "run-new"
+    assert rundir.path.is_dir()
+    assert list(rundir.manifest) == [
+        "run_id", "created_at", "impl", "model", "base_url",
+        "scripts_dir", "gold_dir", "sample_count", "samples",
+    ]
+    assert rundir.manifest["scripts_dir"] == str(tmp_path / "scripts")
+    assert rundir.manifest["gold_dir"] == str(tmp_path / "gold")
+    assert rundir.manifest["samples"] == []
+
+
+def test_create_defaults_and_fewshot_arm_key(tmp_path):
+    """缺省 created_at 为本地时区秒精度 ISO；gold_dir 缺省 None；臂运行的
+    fewshot 配置（describe() 的样例库/k/条数）追加在清单尾部。"""
+    import re
+
+    from evals.run_dir import RunMeta
+
+    meta = RunMeta(run_id="run-arm", impl="ollama", model="m", base_url="u")
+    rundir = RunDir.create(
+        tmp_path, meta, scripts_dir="evals/data/scripts", sample_count=1,
+        fewshot={"k": 3, "example_count": 5},
+    )
+    assert rundir.manifest["gold_dir"] is None
+    assert rundir.manifest["fewshot"] == {"k": 3, "example_count": 5}
+    assert list(rundir.manifest)[-1] == "fewshot"
+    assert re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}",
+        rundir.manifest["created_at"],
+    )
+
+
+def test_new_product_shape_frozen_to_product_keys():
+    """产物骨架 18 键且顺序恰为 PRODUCT_KEYS（键序=落盘字节形态）；臂运行
+    追加 fewshot=null，非臂运行无该键。"""
+    from evals.run_dir import RunMeta, new_product
+
+    meta = RunMeta(run_id="run-new", impl="fake", model=None, base_url=None)
+    product = new_product(
+        meta, sample_id="s1", source_id="00000001", disease="小儿咳嗽",
+        gold={"id": "s1"},
+    )
+    assert tuple(product) == PRODUCT_KEYS
+    assert product["sample_id"] == "s1"
+    assert product["run_id"] == "run-new" and product["impl"] == "fake"
+    assert product["status"] is None and product["error"] is None
+    assert product["durations_ms"] == {} and product["segments"] == []
+    assert product["draft"] is None and product["contract"] is None
+    assert product["gold"] == {"id": "s1"} and product["first_sample_walk"] is None
+    assert "fewshot" not in product  # 非臂运行产物形态与 baseline 完全一致
+
+    arm = new_product(meta, sample_id="s1", source_id=None, disease=None,
+                      gold=None, arm=True)
+    assert tuple(arm) == PRODUCT_KEYS + ("fewshot",)
+    assert arm["fewshot"] is None  # 臂运行恒有该键；抽取未发生保持 null
+
+
+def test_manifest_entry_derives_five_frozen_keys():
+    """清单样本条目 5 键派生：contract 有无、首样本走查 PDF 有无。"""
+    from evals.run_dir import manifest_entry
+
+    ok = {"sample_id": "s1", "status": "draft_ready", "contract": {"valid": True},
+          "first_sample_walk": {"pdf_file": "s1.pdf"}}
+    assert manifest_entry(ok) == {
+        "sample_id": "s1", "status": "draft_ready", "contract_valid": True,
+        "result_file": "s1.json", "pdf_file": "s1.pdf",
+    }
+    failed = {"sample_id": "s2", "status": "failed", "contract": None,
+              "first_sample_walk": None}
+    assert manifest_entry(failed) == {
+        "sample_id": "s2", "status": "failed", "contract_valid": None,
+        "result_file": "s2.json", "pdf_file": None,
+    }
+    walk_failed = {"sample_id": "s3", "status": "draft_ready",
+                   "contract": {"valid": False},
+                   "first_sample_walk": {"error": "首样本编辑定稿导出失败：boom"}}
+    assert manifest_entry(walk_failed)["pdf_file"] is None  # 走查失败无 PDF 不登记
+
+
+def test_write_product_flushes_and_registers_readable_by_open(tmp_path):
+    """write_product：产物按 dump_json 规范落盘 + 清单条目登记；write_manifest
+    落 run.json 后读侧 RunDir.open 原样可消费（写侧产物=读侧输入，同一缝）。"""
+    from evals.run_dir import RunMeta, new_product
+
+    meta = RunMeta(run_id="run-write", impl="fake", model=None, base_url=None)
+    rundir = RunDir.create(
+        tmp_path, meta, scripts_dir=tmp_path / "scripts", sample_count=2,
+        created_at="2026-10-03T12:00:00+08:00",
+    )
+    products = []
+    for sample_id in ("s1", "s2"):
+        product = new_product(meta, sample_id=sample_id, source_id=None,
+                              disease=None, gold=None)
+        product["status"] = "draft_ready"
+        product["contract"] = {"valid": sample_id == "s1"}
+        products.append(product)
+        rundir.write_product(product)
+
+    for product in products:
+        raw = (rundir.path / f"{product['sample_id']}.json").read_text(encoding="utf-8")
+        assert raw == json.dumps(product, ensure_ascii=False, indent=2) + "\n"
+    assert [e["sample_id"] for e in rundir.manifest["samples"]] == ["s1", "s2"]
+    assert rundir.manifest["samples"][0]["contract_valid"] is True
+    assert rundir.manifest["samples"][1]["contract_valid"] is False
+
+    rundir.write_manifest()
+    reopened = RunDir.open(rundir.path)
+    assert reopened.manifest == rundir.manifest
+    assert reopened.products == products
+

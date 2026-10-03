@@ -11,7 +11,9 @@ make_product / build_run_dir（逐样本产物 18 键形态 + run.json 清单组
 产物键集与 evals.run_dir.PRODUCT_KEYS 对齐（make_product 内建相等性断言：
 落盘格式冻结，写侧或夹具改键先红）。fill_derived=True 时按真实跑批产物同形
 填 contract / fabrication_check / anchor_stats（核验门夹具形态：源 run 的派生
-块已填好），派生块经 evals.run_dir 的三个派生视图产出。
+块已填好），派生块经 evals.run_dir 的三个派生视图产出。run 目录组装经写侧
+同一缝（票 #35：RunDir.create / write_product / write_manifest）——夹具产物
+与真实跑批同一写路径，清单条目随之由产物派生（contract 填好则登记 True）。
 """
 
 from __future__ import annotations
@@ -21,6 +23,8 @@ from pathlib import Path
 
 from evals.run_dir import (
     PRODUCT_KEYS,
+    RunDir,
+    RunMeta,
     anchor_stats_view,
     build_fabrication_check,
     check_contract,
@@ -107,14 +111,25 @@ def build_run_dir(
 ) -> Path:
     """把产物列表组装成 run 目录：run.json（枚举入口）+ 逐样本 JSON。
 
-    fill_derived=True 时 draft_ready 样本先按真实跑批产物同形填派生块
-    （就地补 contract / fabrication_check / anchor_stats，核验门夹具形态）。
+    经写侧同一缝（RunDir.create / write_product / write_manifest，票 #35）：
+    created_at 固定为既有夹具值（跨提交可比）。fill_derived=True 时
+    draft_ready 样本先按真实跑批产物同形填派生块（就地补 contract /
+    fabrication_check / anchor_stats，核验门夹具形态）。
     """
     meta = run_meta or FAKE_RUN_META
-    resolved_run_id = run_id if run_id is not None else meta["run_id"]
-    run_dir = tmp_path / resolved_run_id
-    run_dir.mkdir(parents=True)
-    entries = []
+    holder = RunDir.create(
+        tmp_path,
+        RunMeta(
+            run_id=run_id if run_id is not None else meta["run_id"],
+            impl=meta["impl"],
+            model=meta["model"],
+            base_url=meta["base_url"],
+        ),
+        scripts_dir="evals/data/scripts",
+        gold_dir="evals/data/gold",
+        sample_count=len(products),
+        created_at="2026-10-02T12:00:00",
+    )
     for product in products:
         if fill_derived and product["status"] == "draft_ready" and product["draft"] is not None:
             product["contract"] = check_contract(product["draft"], product["segments"])
@@ -122,28 +137,6 @@ def build_run_dir(
                 product["draft"], product["segments"]
             )
             product["anchor_stats"] = anchor_stats_view(product["draft"], product["segments"])
-        dump(run_dir / f"{product['sample_id']}.json", product)
-        entries.append(
-            {
-                "sample_id": product["sample_id"],
-                "status": product["status"],
-                "contract_valid": None,
-                "result_file": f"{product['sample_id']}.json",
-                "pdf_file": None,
-            }
-        )
-    dump(
-        run_dir / "run.json",
-        {
-            "run_id": resolved_run_id,
-            "created_at": "2026-10-02T12:00:00",
-            "impl": meta["impl"],
-            "model": meta["model"],
-            "base_url": meta["base_url"],
-            "scripts_dir": "evals/data/scripts",
-            "gold_dir": "evals/data/gold",
-            "sample_count": len(products),
-            "samples": entries,
-        },
-    )
-    return run_dir
+        holder.write_product(product)
+    holder.write_manifest()
+    return holder.path
