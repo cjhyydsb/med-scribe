@@ -24,7 +24,8 @@
 
 派生视图只产出不改写产物（核验门的降 null 是它自己对视图的消费）：
 
-- check_contract(draft, segments) —— 契约校验明细（schema / 锚点真实性 / null 语义）
+- check_contract(draft, segments) —— 契约校验明细（schema / 锚点真实性 / null 语义；
+  锚点有效性循环与产品初稿核验同一来源 app.extraction.missing_anchor_ids，票 #38）
 - build_fabrication_check(draft, segments) —— 编造核查清单（非空字段与锚点分段原文并排）
 - anchor_stats_view(draft, segments) —— 锚点统计基础三键（分段数 / 非空 / 空字段数）
 """
@@ -38,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app.contracts import draft_field_labels, draft_validation_errors
-from app.extraction import DRAFT_FIELD_KEYS
+from app.extraction import DRAFT_FIELD_KEYS, missing_anchor_ids
 from evals.output import dump_json
 
 #: 运行清单文件名：跑批产物的枚举入口（run_sample 落盘的逐样本 JSON 按此枚举）。
@@ -152,17 +153,22 @@ def check_contract(draft_payload: dict, segments: list[dict]) -> dict:
     """契约校验明细：schema（draft.schema.json）/ 锚点真实性 / null 语义三项。
 
     派生视图：只产出不改写产物（draft 与 segments 原样返回新结构）。
+    锚点真实性经产品侧同一来源（app.extraction.missing_anchor_ids，票 #38）；
+    错误明细的消息措辞为落盘冻结口径，与产品红线抛错消息刻意不同形。
     """
     schema_errors = draft_validation_errors(draft_payload)
 
-    known_ids = {seg["id"] for seg in segments}
-    anchor_errors: list[str] = []
-    for key, value in draft_payload.items():
-        if value is None:
-            continue
-        missing = [sid for sid in value["anchor_segment_ids"] if sid not in known_ids]
-        if missing:
-            anchor_errors.append(f"{key}: 锚点指向不存在的转写分段 {sorted(missing)}")
+    missing_by_field = missing_anchor_ids(
+        {
+            key: value["anchor_segment_ids"] if value is not None else None
+            for key, value in draft_payload.items()
+        },
+        {seg["id"] for seg in segments},
+    )
+    anchor_errors: list[str] = [
+        f"{key}: 锚点指向不存在的转写分段 {sorted(missing)}"
+        for key, missing in missing_by_field.items()
+    ]
 
     null_errors: list[str] = []
     if set(draft_payload) != set(DRAFT_FIELD_KEYS):

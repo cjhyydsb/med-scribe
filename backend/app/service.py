@@ -12,7 +12,12 @@ from app.config import AppConfig
 from app.consultation import ConsultationStatus
 from app.contracts import validate_draft_payload
 from app.db import Database, FINAL_VISIBLE_STATUSES, InvalidStatusError
-from app.extraction import Draft, Extractor, TranscriptSegmentWithId
+from app.extraction import (
+    Draft,
+    Extractor,
+    TranscriptSegmentWithId,
+    missing_anchor_ids,
+)
 from app.pdf_export import export_filename, render_medical_record_pdf
 from app.transcription import Transcriber
 
@@ -144,12 +149,18 @@ class ConsultationService:
 
     @staticmethod
     def _check_draft(draft: Draft, segments: list[TranscriptSegmentWithId]) -> None:
-        """红线校验：输出符合契约，且锚点指向真实存在的转写分段（ADR-0004）。"""
+        """红线校验：输出符合契约，且锚点指向真实存在的转写分段（ADR-0004）。
+
+        锚点有效性循环与跑批派生视图同一来源（app.extraction.missing_anchor_ids，
+        票 #38）；此处只保留产品侧口径：任一违例字段即抛错，抽取落 failed。
+        """
         validate_draft_payload(draft.to_payload())
-        known_ids = {seg.id for seg in segments}
-        for key, value in draft.fields.items():
-            if value is None:
-                continue
-            missing = set(value.anchor_segment_ids) - known_ids
-            if missing:
-                raise ValueError(f"字段 {key} 的锚点指向不存在的转写分段：{sorted(missing)}")
+        missing_by_field = missing_anchor_ids(
+            {
+                key: value.anchor_segment_ids if value is not None else None
+                for key, value in draft.fields.items()
+            },
+            {seg.id for seg in segments},
+        )
+        for key, missing in missing_by_field.items():
+            raise ValueError(f"字段 {key} 的锚点指向不存在的转写分段：{sorted(missing)}")

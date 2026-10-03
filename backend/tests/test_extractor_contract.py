@@ -4,9 +4,14 @@
 - Extractor 端口（backend/app/extraction.py）——与 Transcriber 对称的注入端口
 - 输出契约（backend/app/contracts/draft.schema.json）
 - 假实现（backend/app/fake_extractor.py）
+- 锚点有效性循环单一源 missing_anchor_ids（app/extraction.py，票 #38）——
+  产品初稿核验（app/service._check_draft）与跑批派生视图（evals.run_dir.
+  check_contract）共同消费，两侧不再各抄一份循环
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import pytest
 
@@ -17,7 +22,12 @@ from app.contracts import (
     load_draft_schema,
     validate_draft_payload,
 )
-from app.extraction import DRAFT_FIELD_KEYS, Draft, TranscriptSegmentWithId
+from app.extraction import (
+    DRAFT_FIELD_KEYS,
+    Draft,
+    TranscriptSegmentWithId,
+    missing_anchor_ids,
+)
 from app.fake_extractor import FakeExtractor
 
 
@@ -160,3 +170,47 @@ def test_draft_validation_errors_feeds_validate_draft_payload():
     with pytest.raises(DraftContractError, match="diagnosis"):
         validate_draft_payload(payload)
     assert len(draft_validation_errors(payload)) == 1
+
+
+# ---------- 锚点有效性循环单一源（票 #38：产品初稿核验与跑批派生共同消费） ----------
+
+
+def test_missing_anchor_ids_reports_only_violating_fields():
+    """逐字段核对：None 字段跳过（对话未提及），全命中的字段不进结果。"""
+    anchors_by_field = {
+        "chief_complaint": (2,),          # 全命中
+        "present_illness": (2, 9),        # 9 不存在
+        "past_history": None,             # 对话未提及：跳过
+        "diagnosis": (11,),               # 11 不存在
+    }
+    assert missing_anchor_ids(anchors_by_field, {1, 2, 3}) == {
+        "present_illness": [9],
+        "diagnosis": [11],
+    }
+
+
+def test_missing_anchor_ids_all_known_gives_empty():
+    assert missing_anchor_ids({"chief_complaint": (1, 3)}, {1, 2, 3}) == {}
+    assert missing_anchor_ids({}, {1}) == {}
+
+
+def test_missing_anchor_ids_preserves_occurrence_order_and_duplicates():
+    """编号列表保留出现顺序与重复：排序/去重口径属消费方（产品升序去重抛错、
+    评测明细随 sorted 呈现），核心不做第二套口径。"""
+    assert missing_anchor_ids({"chief_complaint": (9, 2, 9, 8)}, {1, 2, 3}) == {
+        "chief_complaint": [9, 9, 8]
+    }
+
+
+def test_anchor_validity_loop_single_source():
+    """#38 单一来源守卫：产品初稿核验（app/service._check_draft）与跑批派生
+    视图（evals.run_dir.check_contract）都消费 app.extraction.missing_anchor_ids，
+    两侧不再各自内联锚点有效性循环（改回内联先红这里）。"""
+    backend_root = Path(__file__).resolve().parent.parent
+    service_src = (backend_root / "app" / "service.py").read_text(encoding="utf-8")
+    run_dir_src = (backend_root / "evals" / "run_dir.py").read_text(encoding="utf-8")
+    for name, source in (("app/service.py", service_src), ("evals/run_dir.py", run_dir_src)):
+        assert "missing_anchor_ids(" in source, f"{name} 未消费锚点有效性单一源"
+    # 历史内联形态不回潮：产品侧集合差、评测侧逐个成员判断
+    assert "- known_ids" not in service_src
+    assert "not in known_ids" not in run_dir_src
