@@ -48,6 +48,9 @@
   first_sample_walk                 仅首条样本：{edited_field_key, edited_field_label,
                                     edited_text, finalized, diff, pdf_file, pdf_size_bytes}
                                     （编辑→定稿→导出链路记录），其余样本为 null
+
+读侧：打开既有目录 / 按清单迭代 / 读逐样本产物 / 三种派生视图经 evals.run_dir
+（票 #33，四个读方——评分、语义评分、核验门、报告渲染——同一缝）。
 """
 
 from __future__ import annotations
