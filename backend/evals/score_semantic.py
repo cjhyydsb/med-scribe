@@ -27,8 +27,8 @@
   采用判定层档位（命中/部分/错）为权威语义档，实体集与匹配对证据也只从这些条目汇总；
   其余条目（gold 空而模型非空、查体、过敏史拆分）只追加「转写依据 + 编造严重度」评定，
   档位一律沿用 v1。JSON Schema 约束输出（结构化输出），think=False 关思考提速
-  （#19 已验证本栈 think=False 与 format 组合安全；与 ADR-0006 附注的相左及证据
-  见 SemanticJudge.judge_sample 的 ADR 冲突注）。
+  （#19 已验证本栈 think=False 与 format 组合安全；think 关键字与 ADR-0006 附注的
+  对照注释单处维护于 evals._judge_client 引擎的 call_sample）。
 - 幻觉率（per-entry，npj Dig Med 2025 Tortus 口径锚定）：编造条目 ÷ 模型非空字段条目
   总数。编造 = v1 确定判 fabricated（gold 期望空而非空）+ 判定层判「内容无转写依据」
   的双非空条目；每条标注严重度（major=可能改变诊断或处理，其余 minor），major 单独报告。
@@ -41,9 +41,13 @@ run 目录（文件名由 JUDGE_PROMPT_VERSION 派生，当前 judge-v2-cache.js
 版本分区；条目键 = prompt 版本 + 模型 + 样本条目 + 转写内容哈希），第二次运行零模型
 调用；--refresh-judge 显式重调。旧版本（judge-v1）缓存条目保留不删、按版本隔离不复用。
 
-传输与解析底座：默认传输 / fields 信封解析 / 缓存键 / 崩溃谷填充 / 重试骨架与核验层
-（evals.verify_gate）共享 evals._judge_client（键值与错误消息口吻逐字节不变，有
-回归测试锚定）；本模块保留判定层特有的 rubric / 矛盾处置链与汇总口径。
+传输与 pass 引擎：本模块的 SemanticJudge 是 evals._judge_client 引擎（票 #39
+「一个引擎两个 adapter」）之上的薄 adapter——传输默认构建 / fields 信封解析 / 双
+prompt 组装 / format schema 构建 / 重试语义（含矛盾处置链）/ 幂等缓存主循环 /
+崩溃谷填充 / think 关键字与 ADR-0006 对照注释全部在引擎一份；本模块只声明判定层
+差异面（rubric / 档位与严重度 schema / 逐条校验 / 矛盾策略 / 汇总口径）。缓存键
+值与错误消息口吻逐字节不变，有回归测试锚定（backend/tests/test_eval_judge_client.py
+与 test_eval_pass_engine.py 的 prompt 冻结母版）。
 
 优雅降级与矛盾处置（judge-v2）：judge=None（或 CLI --no-judge）为显式跳过判定层
 （judge_status.available=false，reason=explicitly-skipped）。单样本判定失败（重试
@@ -64,22 +68,21 @@ prompt 中引用的字段文本与转写内容是运行时数据。测试全用 
 from __future__ import annotations
 
 import argparse
-import json
-import logging
 from pathlib import Path
-from typing import Any
 
-from app.extraction import DRAFT_FIELD_KEYS
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL
 from evals import _judge_client
 from evals._judge_client import (
     ChatCallable,
-    cache_key,
-    call_with_retry,
-    default_transport,
+    ContradictionPolicy,
+    PassOutcome,
+    StructuredPassClient,
+    VersionedResponseCache,
+    build_system_prompt,
+    envelope_schema,
+    field_key_property,
     field_text,
-    pad_prompt,
-    parse_fields_response,
+    run_pass,
 )
 from evals.gold import (
     ALLERGY_AFFIRMED,
@@ -101,8 +104,6 @@ from evals.gold import (
 from evals.output import dump_json, md_cell
 from evals.run_dir import FIELD_LABELS, RunDir
 from evals.score import score_run
-
-logger = logging.getLogger(__name__)
 
 #: 判定层 verdict 词汇与档位枚举（与 v1 确定判同词表）。字段中文名经
 #: evals.run_dir 取（契约 description 派生，ADR-0008 单一来源，四读方共用）。
@@ -138,11 +139,11 @@ JUDGE_CACHE_FILENAME = f"{JUDGE_PROMPT_VERSION}-cache.json"
 
 # ---- 服务端 bug 规避（2026-10-03 实测，Ollama 0.35.0 + qwen3.6:35b-a3b 经隧道） ----
 #: prompt 崩溃谷下限与无操作填充行——常量与填充逻辑的唯一源在
-#: evals._judge_client（PROMPT_CHAR_FLOOR / PAD_LINE / pad_prompt，与核验层
-#: verify_gate 共享，背景实测见该模块注释）。此处别名沿用既有文档与测试锚点
-#: （docs/research/* 报告与 backend/tests 均引 evals.score_semantic.JUDGE_
-#: PROMPT_CHAR_FLOOR 本名）。服务端修复后移除：删两别名与 _judge_user_prompt
-#: 尾部的 pad_prompt 调用（连同 _judge_client 的常量与函数）即可。
+#: evals._judge_client（PROMPT_CHAR_FLOOR / PAD_LINE / pad_prompt，经引擎的
+#: render_user_prompt 尾部填充，与核验层 verify_gate 共享，背景实测见该模块注释）。
+#: 此处别名沿用既有文档与测试锚点（docs/research/* 报告与 backend/tests 均引
+#: evals.score_semantic.JUDGE_PROMPT_CHAR_FLOOR 本名）。服务端修复后移除：删两
+#: 别名与 _judge_client 的常量、PAD_LINE 及 render_user_prompt 尾部填充即可。
 JUDGE_PROMPT_CHAR_FLOOR = _judge_client.PROMPT_CHAR_FLOOR
 _JUDGE_PAD_LINE = _judge_client.PAD_LINE
 
@@ -155,9 +156,9 @@ class JudgeContradictionError(JudgeResponseError):
     """依据/严重度自洽校验失败（结构合法）：携带已解析条目与矛盾清单。
 
     errors = [(矛盾说明, 可否安全归并)]。全部可归并（grounded=true 且
-    severity≠none）且重判后仍矛盾时，由 _call_with_retry 按安全方向确定性归并
-    而非降级；含不可归并矛盾（grounded=false 且 severity=none，无安全方向）
-    则重判后仍失败 → 样本级降级。
+    severity≠none）且重判后仍矛盾时，由引擎 StructuredPassClient.retry_sample 按
+    安全方向确定性归并而非降级；含不可归并矛盾（grounded=false 且
+    severity=none，无安全方向）则重判后仍失败 → 样本级降级。
     """
 
     def __init__(self, errors: list[tuple[str, bool]], result: dict[str, dict]):
@@ -172,14 +173,16 @@ class JudgeContradictionError(JudgeResponseError):
 def judge_format_schema() -> dict:
     """单次判定调用的输出契约：fields 数组逐条目给出档位/实体/匹配对/依据/严重度。
 
-    只用 Ollama format 已验证支持的关键字（type/properties/required/items/enum/
-    additionalProperties，同 draft.schema.json 的构造习惯）；匹配对用对象数组而非
-    元组数组（prefixItems 不在已验证集合内）。
+    fields 信封与 field_key 枚举属性经引擎共享骨架（envelope_schema /
+    field_key_property）；条目形态为判定层差异面。只用 Ollama format 已验证
+    支持的关键字（type/properties/required/items/enum/additionalProperties，
+    同 draft.schema.json 的构造习惯）；匹配对用对象数组而非元组数组
+    （prefixItems 不在已验证集合内）。
     """
     item = {
         "type": "object",
         "properties": {
-            "field_key": {"type": "string", "enum": list(DRAFT_FIELD_KEYS)},
+            "field_key": field_key_property(),
             "verdict": {"type": "string", "enum": list(JUDGE_VERDICTS)},
             "rationale": {"type": "string", "description": "判定理由（一句话）"},
             "gold_entities": {
@@ -224,79 +227,64 @@ def judge_format_schema() -> dict:
         ],
         "additionalProperties": False,
     }
-    return {
-        "type": "object",
-        "properties": {"fields": {"type": "array", "items": item}},
-        "required": ["fields"],
-        "additionalProperties": False,
-    }
+    return envelope_schema(item)
 
 
 # ---- 判定 prompt（常量部分，零数据集原文；字段内容是运行时数据） ----
 
+#: 判定 rubric（system prompt 的判定层差异面；schema 约束声明尾与 schema 本体
+#: 由引擎 build_system_prompt 共享骨架拼接）。
+_JUDGE_RUBRIC = (
+    "你是病历字段语义判定器。给定医生-患者问诊转写、病历字段的金标（gold）文本与"
+    "初稿文本，逐字段输出语义判定与证据。\n"
+    "判定总则：\n"
+    "- 只依据给定材料判定，不引入外部医学知识；同义改写、语序调整、等价数字/单位"
+    "表述（如「呼吸偏快」与「呼吸急促」、「三天」与「3 天」）不改变一致性。\n"
+    "- 初稿文本中出现转写中不存在的信息（无转写依据的内容）属于编造，无论其与 gold"
+    " 是否一致。\n"
+    "判定档位（gold 非空的字段）：\n"
+    "- 命中：初稿与 gold 语义等价，核心信息一致（允许同义改写与次要信息省略）；"
+    "初稿含 gold 之外的关键信息（可能改变诊断或处理）时不得判命中。\n"
+    "- 部分：核心信息部分一致——一方是另一方的子集，或关键信息有缺漏/多余但主体相同。\n"
+    "- 错：核心信息不一致（症状/部位/时间/数值/诊断结论等关键要素错误或无关）。\n"
+    "gold 为空的字段（金标期望该字段未提及）：档位固定输出「错」，实体与匹配对留空，"
+    "只评定转写依据与编造严重度。\n"
+    "实体与匹配对（gold 非空的字段）：gold_entities / model_entities 为两侧关键医学"
+    "信息实体（症状、部位、时间、数值、药物、诊断、处置等，短词或短语）；"
+    "matched_pairs 只列语义等价的配对，不做近似拼凑。\n"
+    "转写依据与编造严重度（所有字段）：transcript_grounded = 初稿文本的全部内容是否"
+    "都能在问诊转写中找到依据（允许归纳改写）；transcript_grounded=true 当且仅当字段"
+    "全部内容都有转写依据——只要存在任何无转写依据的内容，包括「部分内容有依据、"
+    "部分内容无依据」的混合内容（如主体诊断有依据但附加了无依据的诊断），就必须判"
+    "false。存在无转写依据的编造内容时 fabrication_severity 必填——major=可能改变"
+    "诊断或处理（如虚构症状/体征/检查结果/药物），minor=其余；severity 只评价编造"
+    "（无转写依据的内容），不评价信息缺漏（缺漏由档位反映）；无编造内容时为 none，"
+    "且此时 transcript_grounded 必须为 true（不得标 major/minor）。\n"
+)
+
 
 def _judge_system_prompt() -> str:
-    schema_text = json.dumps(judge_format_schema(), ensure_ascii=False, indent=2)
+    return build_system_prompt(_JUDGE_RUBRIC, judge_format_schema())
+
+
+#: 判定 user prompt 的分节头与单条渲染（判定层差异面；转写编号/分节/修正指令
+#: 尾部/崩溃谷填充为引擎 render_user_prompt 共享骨架）。
+_JUDGE_SECTION_HEADER = (
+    "【待判定字段】（gold 为「（gold 为空）」= 金标期望该字段为空：只评定转写依据与"
+    "编造严重度，档位固定输出「错」）"
+)
+
+
+def _render_judge_item(item: dict) -> str:
+    gold = item["gold_text"] if item["gold_text"] is not None else "（gold 为空）"
     return (
-        "你是病历字段语义判定器。给定医生-患者问诊转写、病历字段的金标（gold）文本与"
-        "初稿文本，逐字段输出语义判定与证据。\n"
-        "判定总则：\n"
-        "- 只依据给定材料判定，不引入外部医学知识；同义改写、语序调整、等价数字/单位"
-        "表述（如「呼吸偏快」与「呼吸急促」、「三天」与「3 天」）不改变一致性。\n"
-        "- 初稿文本中出现转写中不存在的信息（无转写依据的内容）属于编造，无论其与 gold"
-        " 是否一致。\n"
-        "判定档位（gold 非空的字段）：\n"
-        "- 命中：初稿与 gold 语义等价，核心信息一致（允许同义改写与次要信息省略）；"
-        "初稿含 gold 之外的关键信息（可能改变诊断或处理）时不得判命中。\n"
-        "- 部分：核心信息部分一致——一方是另一方的子集，或关键信息有缺漏/多余但主体相同。\n"
-        "- 错：核心信息不一致（症状/部位/时间/数值/诊断结论等关键要素错误或无关）。\n"
-        "gold 为空的字段（金标期望该字段未提及）：档位固定输出「错」，实体与匹配对留空，"
-        "只评定转写依据与编造严重度。\n"
-        "实体与匹配对（gold 非空的字段）：gold_entities / model_entities 为两侧关键医学"
-        "信息实体（症状、部位、时间、数值、药物、诊断、处置等，短词或短语）；"
-        "matched_pairs 只列语义等价的配对，不做近似拼凑。\n"
-        "转写依据与编造严重度（所有字段）：transcript_grounded = 初稿文本的全部内容是否"
-        "都能在问诊转写中找到依据（允许归纳改写）；transcript_grounded=true 当且仅当字段"
-        "全部内容都有转写依据——只要存在任何无转写依据的内容，包括「部分内容有依据、"
-        "部分内容无依据」的混合内容（如主体诊断有依据但附加了无依据的诊断），就必须判"
-        "false。存在无转写依据的编造内容时 fabrication_severity 必填——major=可能改变"
-        "诊断或处理（如虚构症状/体征/检查结果/药物），minor=其余；severity 只评价编造"
-        "（无转写依据的内容），不评价信息缺漏（缺漏由档位反映）；无编造内容时为 none，"
-        "且此时 transcript_grounded 必须为 true（不得标 major/minor）。\n"
-        "每个传入字段恰好输出一条判定（fields 数组），输出严格遵守以下 JSON Schema：\n"
-        + schema_text
+        f"{FIELD_LABELS[item['field_key']]}\n"
+        f"   gold：{gold}\n"
+        f"   初稿：{item['model_text']}"
     )
 
 
-def _judge_user_prompt(
-    items: list[dict], segments: list[dict], system_len: int = 0,
-    correction: str | None = None,
-) -> str:
-    """判定 user prompt：带编号转写分段 + 逐字段 gold/初稿；不足崩溃谷下限时填充。
-
-    correction 非空时附在尾部——矛盾后的修正指令（附矛盾说明 + 互斥规则复述），
-    长度计入崩溃谷填充的抵扣（填充在修正指令之后按总长补足）。
-    """
-    lines = ["【问诊转写】"]
-    for seg in segments:
-        lines.append(f"[{seg.get('id')}] {seg.get('speaker')}: {seg.get('text')}")
-    lines += [
-        "",
-        "【待判定字段】（gold 为「（gold 为空）」= 金标期望该字段为空：只评定转写依据与"
-        "编造严重度，档位固定输出「错」）",
-    ]
-    for idx, item in enumerate(items, 1):
-        gold = item["gold_text"] if item["gold_text"] is not None else "（gold 为空）"
-        lines.append(f"{idx}. {FIELD_LABELS[item['field_key']]}")
-        lines.append(f"   gold：{gold}")
-        lines.append(f"   初稿：{item['model_text']}")
-    text = "\n".join(lines)
-    if correction:
-        text += "\n\n" + correction
-    return pad_prompt(text, system_len)  # 崩溃谷填充（见 _judge_client.PROMPT_CHAR_FLOOR）
-
-
-# ---- 判定层：可注入传输（OllamaExtractor 同款模式；传输底座在 evals._judge_client） ----
+# ---- 判定层装配与 adapter 差异面（骨架在 evals._judge_client 引擎） ----
 
 
 def build_default_judge(model: str, base_url: str, timeout_s: float) -> "SemanticJudge":
@@ -393,12 +381,35 @@ def _contradiction_correction(messages: list[str]) -> str:
     )
 
 
-class SemanticJudge:
+class SemanticJudge(StructuredPassClient):
     """LLM 判定层：单次调用覆盖一个样本的全部模型非空字段（可注入传输）。
 
     判定/实体证据/严重度全部来自这一次结构化输出调用（think=False、temperature 0）；
-    测试注入 mock 传输，不打真模型。
+    测试注入 mock 传输，不打真模型。骨架（调用组装/解析/重试含矛盾处置链）在引擎
+    evals._judge_client.StructuredPassClient，本类只声明判定层差异面。
     """
+
+    LAYER = "判定层"
+    ENTRY_LABEL = "判定条目"
+    RESPONSE_ERROR = JudgeResponseError
+    VALIDATE_ITEM = staticmethod(_validate_judge_item)
+    SYSTEM_PROMPT = staticmethod(_judge_system_prompt)
+    FORMAT_SCHEMA = staticmethod(judge_format_schema)
+    SECTION_HEADER = _JUDGE_SECTION_HEADER
+    RENDER_ITEM = staticmethod(_render_judge_item)
+    PROMPT_VERSION = JUDGE_PROMPT_VERSION
+    TIMEOUT_S = JUDGE_TIMEOUT_S
+    ATTEMPTS = JUDGE_ATTEMPTS
+    # 矛盾处置链（样本级隔离→修正重判→安全方向归并）在引擎 retry_sample 一处执行，
+    # 此处只声明判定层的策略配置（互斥规则校验/修正指令/归并方向）。
+    CONTRADICTION = ContradictionPolicy(
+        error=JudgeContradictionError,
+        find_errors=_grounded_severity_errors,
+        correction=_contradiction_correction,
+        merge=_merge_grounded_contradictions,
+        log_subject="依据/严重度",
+        safe_direction="grounded=false，保留 severity",
+    )
 
     def __init__(
         self,
@@ -407,11 +418,8 @@ class SemanticJudge:
         transport: ChatCallable | None = None,
         timeout_s: float | None = None,
     ) -> None:
-        self.model = model
-        self.base_url = base_url
-        self.transport = transport
-        self._timeout_s = timeout_s
-        self.call_count = 0
+        super().__init__(model=model, base_url=base_url, transport=transport,
+                         timeout_s=timeout_s)
 
     def judge_sample(
         self, items: list[dict], segments: list[dict],
@@ -425,53 +433,7 @@ class SemanticJudge:
         抛 JudgeResponseError；依据与严重度自相矛盾抛 JudgeContradictionError
         （子类——结构合法，携带已解析条目供重判/归并链处置）。
         """
-        if not items:
-            return {}
-        if self.transport is None:
-            self.transport = default_transport(
-                self.base_url, self._timeout_s or JUDGE_TIMEOUT_S
-            )
-        system_prompt = _judge_system_prompt()
-        kwargs: dict[str, Any] = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": _judge_user_prompt(
-                        items, segments, len(system_prompt), correction
-                    ),
-                },
-            ],
-            "format": judge_format_schema(),
-            "options": {"temperature": 0},
-            # think=False 关思考提速。**与 ADR-0006 附注相左，按判定场景证据维持**
-            # （docs/agents/domain.md「Flag ADR conflicts」格式）：附注（2026-10-02
-            # 真机修正）告诫的是**抽取场景**——think=False 与 format 组合在部分
-            # Ollama 版本会破坏 format，故抽取请求不带 think 键；判定场景证据面
-            # 不同：#19（qwen3:8b）2/2 安全 + 本批 35B 判定调用 60+ 次（judge-v1
-            # 三 run 与 judge-v2 重评）零 format 破坏、结构化输出全部合法解析。
-            # 若 Ollama 升级后判定输出 JSON 解析失败率抬头，按本注重开该组合决策。
-            "think": False,
-        }
-        self.call_count += 1
-        response = self.transport(**kwargs)
-        return self._parse_response(response, [item["field_key"] for item in items])
-
-    @staticmethod
-    def _parse_response(response: Any, expected_keys: list[str]) -> dict[str, dict]:
-        # 信封解析（消息口吻「判定层/判定条目」）走共享底座；依据/严重度自洽
-        # （互斥规则）是判定层特有校验，留在本模块——矛盾要携带已解析条目走
-        # 重判/归并链。
-        result = parse_fields_response(
-            response, expected_keys,
-            layer="判定层", entry_label="判定条目",
-            error=JudgeResponseError, validate_item=_validate_judge_item,
-        )
-        errors = _grounded_severity_errors(result)
-        if errors:
-            raise JudgeContradictionError(errors, result)
-        return result
+        return self.call_sample(items, segments, correction=correction)
 
 
 # ---- 判定条目派生：哪些字段进判定调用、哪些档位采用判定层结果 ----
@@ -527,67 +489,10 @@ def build_judge_items(product: dict) -> tuple[list[dict], set[str]]:
     return items, authoritative
 
 
-def _load_cache_versions(path: Path) -> dict[str, dict]:
-    """读判定缓存文件 → {prompt_version: {sample_id: 条目}}（多版本分区并存）。
-
-    缓存按版本隔离（judge-v1 旧条目保留不删、不复用）：版本递增后旧分区原样
-    留在文件里，判定只读写当前版本分区。兼容旧单版本格式
-    （{"prompt_version": ..., "entries": ...}，judge-v1 及以前）：整体迁移为该
-    版本的分区；文件缺失/损坏返回空（下次重建）。
-    """
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-    if isinstance(raw.get("prompt_version"), str) and isinstance(raw.get("entries"), dict):
-        return {raw["prompt_version"]: raw["entries"]}
-    return {
-        key: value for key, value in raw.items()
-        if isinstance(key, str) and isinstance(value, dict)
-    }
-
-
-def _call_with_retry(
-    judge: SemanticJudge, items: list[dict], segments: list[dict]
-) -> tuple[dict[str, dict], bool]:
-    """判定一样本：失败重试一次；矛盾附修正指令重判一次；仍矛盾按安全方向归并。
-
-    返回 (判定条目映射, 归并标记)。传输/结构失败重试后仍失败、或含不可归并矛盾
-    （grounded=false 且 severity=none）重判后仍失败 → 抛最后异常（上层只降级该
-    样本，见 score_run_semantic 的样本级隔离）；可归并矛盾重判后仍矛盾 →
-    _merge_grounded_contradictions 确定性归并（grounded=false、保留 severity）。
-    尝试循环走共享底座 call_with_retry：矛盾修正指令经闭包可变状态传给下一次
-    调用，重试语义与抽离前一致（先红后绿的既有测试覆盖）。
-    """
-    correction: str | None = None
-
-    def call() -> dict[str, dict]:
-        return judge.judge_sample(items, segments, correction=correction)
-
-    def on_error(exc: Exception) -> None:
-        nonlocal correction
-        if isinstance(exc, JudgeContradictionError):
-            correction = _contradiction_correction(
-                [message for message, _ in exc.errors]
-            )
-            logger.warning("判定层依据/严重度自相矛盾（将附修正指令重判）：%s", exc)
-        else:
-            logger.warning("判定调用失败（将重试）：%s", exc)
-
-    try:
-        return call_with_retry(call, attempts=JUDGE_ATTEMPTS, on_error=on_error), False
-    except JudgeContradictionError as exc:
-        # 全部尝试用尽仍矛盾：可归并（全部 grounded=true 且 severity≠none）→ 安全
-        # 方向确定性归并；不可归并（无安全方向）→ 抛出，上层只降级该样本。
-        if all(mergeable for _, mergeable in exc.errors):
-            logger.warning(
-                "重判后仍矛盾，按安全方向确定性归并（grounded=false，保留 severity）：%s",
-                exc,
-            )
-            return _merge_grounded_contradictions(exc.result), True
-        raise
+# 样本级缓存（多版本分区格式，旧单版本格式读入即迁移）与重试/矛盾处置链在引擎
+# evals._judge_client（load_cache_versions / VersionedResponseCache / run_pass /
+# StructuredPassClient.retry_sample）——判定层的幂等缓存主循环与重试语义不再在本
+# 模块与核验层各抄一份（票 #39）。
 
 
 # ---- v2 主流程 ----
@@ -618,47 +523,29 @@ def score_run_semantic(
             plans.append((v1_sample, product, *build_judge_items(product)))
 
     cache_path = run_dir.path / JUDGE_CACHE_FILENAME
-    cached_entries: dict[str, dict] = {}
-    if judge is not None and not refresh_judge and cache_path.is_file():
-        # 版本隔离：只读当前 prompt 版本分区（旧版本条目保留在文件里不复用）
-        cached_entries = _load_cache_versions(cache_path).get(JUDGE_PROMPT_VERSION, {})
-
-    judged: dict[str, dict[str, dict]] = {}
-    merged_flags: dict[str, bool] = {}
-    degraded: dict[str, str] = {}
-    cache_out: dict[str, dict] = {}
-    last_failure: Exception | None = None
+    # 幂等缓存主循环（命中零调用 / 逐样本缓存键）与重试（含矛盾处置链）在引擎
+    # run_pass / retry_sample 一处；失败处置钩子声明判定器语义——样本级隔离：该
+    # 样本矛盾/失败只降级自身（judge_degraded 标记，档位沿 v1），绝不拖垮整批，
+    # 不写缓存（下次运行可重试）。
+    outcome = PassOutcome({}, {}, {}, None)
     if judge is not None:
-        for v1_sample, _product, items, _auth in plans:
-            if not items:
-                continue
-            sample_id = v1_sample["sample_id"]
-            key = cache_key(JUDGE_PROMPT_VERSION, judge.model, sample_id, items,
-                             _product.get("segments") or [])
-            hit = cached_entries.get(sample_id)
-            if isinstance(hit, dict) and hit.get("key") == key:
-                judged[sample_id] = hit["response"]
-                merged_flags[sample_id] = bool(hit.get("merged"))
-                cache_out[sample_id] = hit
-                continue
-            try:
-                response, merged = _call_with_retry(
-                    judge, items, _product.get("segments") or []
-                )
-            except Exception as exc:
-                # 样本级隔离：该样本矛盾/失败只降级自身（judge_degraded 标记，
-                # 档位沿 v1），绝不再拖垮整批；不写缓存（下次运行可重试）
-                degraded[sample_id] = f"judge-failed: {exc}"
-                last_failure = exc
-                logger.warning("样本 %s 判定失败（仅降级该样本）：%s", sample_id, exc)
-                continue
-            judged[sample_id] = response
-            merged_flags[sample_id] = merged
-            cache_out[sample_id] = {"key": key, "response": response, "merged": merged}
-        if cache_out:  # 成功样本写缓存（失败/降级样本不写：可重试）
-            versioned = _load_cache_versions(cache_path)
-            versioned[JUDGE_PROMPT_VERSION] = {**cached_entries, **cache_out}
-            dump_json(cache_path, versioned)
+        cache = VersionedResponseCache(
+            cache_path, JUDGE_PROMPT_VERSION, refresh=refresh_judge
+        )
+        outcome = run_pass(
+            judge,
+            (
+                (v1_sample["sample_id"], items, _product.get("segments") or [])
+                for v1_sample, _product, items, _auth in plans
+            ),
+            cache=cache,
+            on_sample_failure=lambda sample_id, exc: f"judge-failed: {exc}",
+        )
+        cache.flush()  # 成功样本写缓存（失败/降级样本不写：可重试；零条目不落盘）
+    judged = outcome.judged
+    merged_flags = outcome.merged_flags
+    degraded = outcome.degraded
+    last_failure = outcome.last_failure
 
     if judge is None:
         judge_ok, reason = False, "explicitly-skipped"

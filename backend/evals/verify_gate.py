@@ -22,7 +22,8 @@
 
 两项均通过才保留；任一不通过 → 字段降 null（「对话未提及」的产物表示即 null）并
 计数（逐字段核验结论 + 理由落 run 产物），draft_ready 不受阻塞。单次调用覆盖一样本
-全部非空字段（JSON Schema 约束输出、think=false、temperature 0，#19 已验证本栈安全）。
+全部非空字段（JSON Schema 约束输出、think=false、temperature 0，#19 已验证本栈
+安全；think 关键字与 ADR-0006 附注的对照注释单处维护于 evals._judge_client 引擎）。
 
 术语约定（本模块统一）：**核验器**（FieldVerifier，模型 + 可注入传输）/**核验层**/
 **核验**（动作）/「判定」仅指逐字段核验结论（通过/不通过）。历史 JSON 键
@@ -34,7 +35,10 @@ judge_model / judge_status 的语义 = 核验器模型 / 核验器状态——�
 
 幂等：核验响应缓存于输出目录 verifier-gate-cache.json（键 = prompt 版本 + 模型 +
 样本条目 + 转写哈希），重复运行零模型调用、产物逐字节一致；对既有门控输出（同源
-run 的 verify-gate.json 标记）可重做，异己目录拒绝覆盖。
+run 的 verify-gate.json 标记）可重做，异己目录拒绝覆盖。缓存序列化与判定层统一为
+多版本分区格式（票 #39：旧单版本格式读入即迁移，见 evals._judge_client 引擎）；传输/
+解析/重试/缓存主循环骨架同在引擎一份，本模块的 FieldVerifier 是引擎之上的薄 adapter
+（只声明核验层差异面）。
 
 产物（落输出目录）：
 
@@ -55,23 +59,22 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
 import shutil
 import sys
 from pathlib import Path
-from typing import Any
 
 from app.extraction import DRAFT_FIELD_KEYS
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL
 from evals import _judge_client
 from evals._judge_client import (
     ChatCallable,
-    cache_key,
-    call_with_retry,
-    default_transport,
+    StructuredPassClient,
+    VersionedResponseCache,
+    build_system_prompt,
+    envelope_schema,
+    field_key_property,
     field_text,
-    pad_prompt,
-    parse_fields_response,
+    run_pass,
 )
 from evals.output import dump_json, md_cell
 from evals.run_dir import (
@@ -81,15 +84,13 @@ from evals.run_dir import (
     build_fabrication_check,
     check_contract,
 )
-# 崩溃谷规避复用共享底座的常量与填充（不重造）：Ollama 0.35.0 + qwen3.6:35b-a3b
+# 崩溃谷规避复用引擎的常量与填充（不重造）：Ollama 0.35.0 + qwen3.6:35b-a3b
 # 对总长 2600–4200 字符的 prompt 确定性 CUDA 崩溃，不足下限时用无操作指令行确定性
-# 填充，见 evals._judge_client.PROMPT_CHAR_FLOOR 注释（唯一源，与判定层
-# score_semantic 共享；其别名 JUDGE_PROMPT_CHAR_FLOOR/_JUDGE_PAD_LINE 为既有文档
-# 锚点）；服务端修复后两处一并移除。
+# 填充，见 evals._judge_client.PROMPT_CHAR_FLOOR 注释（唯一源，经引擎
+# render_user_prompt 尾部填充；score_semantic 的别名 JUDGE_PROMPT_CHAR_FLOOR 为
+# 既有文档锚点）；服务端修复后两处一并移除。
 PROMPT_CHAR_FLOOR = _judge_client.PROMPT_CHAR_FLOOR
 _PAD_LINE = _judge_client.PAD_LINE
-
-logger = logging.getLogger(__name__)
 
 #: 核验 prompt 版本：rubric/字段口径变更必须递增（缓存键与产物溯源都引用它）。
 #: verify-v2（2026-10-03）：verify-v1 在 20 条 A/B 上三处系统性误杀——诊断要求
@@ -126,12 +127,14 @@ class VerifierUnavailableError(RuntimeError):
 def verifier_format_schema() -> dict:
     """单次核验调用的输出契约：fields 数组逐条给出锚点支撑/字段归属/理由。
 
-    只用 Ollama format 已验证支持的关键字（同 judge_format_schema 的构造习惯）。
+    fields 信封与 field_key 枚举属性经引擎共享骨架（envelope_schema /
+    field_key_property）；条目形态为核验层差异面。只用 Ollama format 已验证
+    支持的关键字（同 judge_format_schema 的构造习惯）。
     """
     item = {
         "type": "object",
         "properties": {
-            "field_key": {"type": "string", "enum": list(DRAFT_FIELD_KEYS)},
+            "field_key": field_key_property(),
             "anchor_supported": {
                 "type": "boolean",
                 "description": "字段全部内容是否都有问诊转写依据（允许同义/归纳改写）",
@@ -148,12 +151,7 @@ def verifier_format_schema() -> dict:
         "required": ["field_key", "anchor_supported", "correct_field", "rationale"],
         "additionalProperties": False,
     }
-    return {
-        "type": "object",
-        "properties": {"fields": {"type": "array", "items": item}},
-        "required": ["fields"],
-        "additionalProperties": False,
-    }
+    return envelope_schema(item)
 
 
 # ---- 核验 prompt（常量部分，零数据集原文） ----
@@ -187,48 +185,48 @@ _FIELD_SCOPE_DOC = (
 )
 
 
+#: 核验 rubric（system prompt 的核验层差异面；schema 约束声明尾与 schema 本体
+#: 由引擎 build_system_prompt 共享骨架拼接）。
+_VERIFIER_RUBRIC = (
+    "你是病历初稿字段核验器。给定医生-患者问诊转写与病历初稿的非空字段，"
+    "逐字段核验以下两项，只依据给定材料判断，不引入外部医学知识：\n"
+    "- 锚点支撑：字段全部内容是否都能在问诊转写中找到依据（允许同义改写与归纳"
+    "改写；转写中不存在的症状/体征/数值/诊断/用药/检查等即无依据）。\n"
+    "- 字段归属：字段内容是否归属该字段的口径；内容属于其他字段口径（放错字段）"
+    "时为不通过。字段口径：\n" + _FIELD_SCOPE_DOC + "\n"
+    "判定规则：\n"
+    "- 两项均通过 → 该字段通过（anchor_supported 与 correct_field 均为 true）；"
+    "任一不通过 → 该字段不通过。\n"
+    "- 归纳容忍：初稿按抽取规范把医生口语表述归纳为规范书面语（如把「一般是上"
+    "呼吸道感染」归纳为「上呼吸道感染」、把「经常感冒」归入既往史、把「这两天」"
+    "换算为「2 天」）属正常抽取行为，应判有支撑；仅当转写中完全没有对应信息来源"
+    "时才判无支撑。\n"
+    "- 初稿随附的「提取锚点」是抽取引擎的自证，仅供参考；核验必须以全转写为准，"
+    "不得仅因锚点存在就判有支撑。\n"
+    "- rationale 用一句话给出核验理由（不通过时指出无支撑的具体内容，或内容应"
+    "归属哪个字段）。\n"
+)
+
+
 def _verifier_system_prompt() -> str:
-    schema_text = json.dumps(verifier_format_schema(), ensure_ascii=False, indent=2)
+    return build_system_prompt(_VERIFIER_RUBRIC, verifier_format_schema())
+
+
+#: 核验 user prompt 的分节头与单条渲染（核验层差异面；转写编号/分节/崩溃谷填充
+#: 为引擎 render_user_prompt 共享骨架）。
+_VERIFIER_SECTION_HEADER = "【待核验初稿字段】（核验以全转写为准；「提取锚点」为抽取引擎自证，仅供参考）"
+
+
+def _render_verifier_item(item: dict) -> str:
+    anchors = "".join(f"[{sid}]" for sid in item["anchor_segment_ids"]) or "（无）"
     return (
-        "你是病历初稿字段核验器。给定医生-患者问诊转写与病历初稿的非空字段，"
-        "逐字段核验以下两项，只依据给定材料判断，不引入外部医学知识：\n"
-        "- 锚点支撑：字段全部内容是否都能在问诊转写中找到依据（允许同义改写与归纳"
-        "改写；转写中不存在的症状/体征/数值/诊断/用药/检查等即无依据）。\n"
-        "- 字段归属：字段内容是否归属该字段的口径；内容属于其他字段口径（放错字段）"
-        "时为不通过。字段口径：\n" + _FIELD_SCOPE_DOC + "\n"
-        "判定规则：\n"
-        "- 两项均通过 → 该字段通过（anchor_supported 与 correct_field 均为 true）；"
-        "任一不通过 → 该字段不通过。\n"
-        "- 归纳容忍：初稿按抽取规范把医生口语表述归纳为规范书面语（如把「一般是上"
-        "呼吸道感染」归纳为「上呼吸道感染」、把「经常感冒」归入既往史、把「这两天」"
-        "换算为「2 天」）属正常抽取行为，应判有支撑；仅当转写中完全没有对应信息来源"
-        "时才判无支撑。\n"
-        "- 初稿随附的「提取锚点」是抽取引擎的自证，仅供参考；核验必须以全转写为准，"
-        "不得仅因锚点存在就判有支撑。\n"
-        "- rationale 用一句话给出核验理由（不通过时指出无支撑的具体内容，或内容应"
-        "归属哪个字段）。\n"
-        "每个传入字段恰好输出一条判定（fields 数组），输出严格遵守以下 JSON Schema：\n"
-        + schema_text
+        f"{FIELD_LABELS[item['field_key']]}\n"
+        f"   初稿：{item['model_text']}\n"
+        f"   提取锚点：{anchors}"
     )
 
 
-def _verifier_user_prompt(items: list[dict], segments: list[dict], system_len: int = 0) -> str:
-    lines = ["【问诊转写】"]
-    for seg in segments:
-        lines.append(f"[{seg.get('id')}] {seg.get('speaker')}: {seg.get('text')}")
-    lines += [
-        "",
-        "【待核验初稿字段】（核验以全转写为准；「提取锚点」为抽取引擎自证，仅供参考）",
-    ]
-    for idx, item in enumerate(items, 1):
-        anchors = "".join(f"[{sid}]" for sid in item["anchor_segment_ids"]) or "（无）"
-        lines.append(f"{idx}. {FIELD_LABELS[item['field_key']]}")
-        lines.append(f"   初稿：{item['model_text']}")
-        lines.append(f"   提取锚点：{anchors}")
-    return pad_prompt("\n".join(lines), system_len)  # 崩溃谷填充（共享底座）
-
-
-# ---- 核验层：可注入传输（SemanticJudge 同款模式；传输底座在 evals._judge_client） ----
+# ---- 核验层装配与 adapter 差异面（骨架在 evals._judge_client 引擎） ----
 
 
 def build_default_verifier(model: str, base_url: str, timeout_s: float) -> "FieldVerifier":
@@ -249,8 +247,25 @@ def _validate_verifier_item(item: object, field_key: str) -> dict:
     return item
 
 
-class FieldVerifier:
-    """核验层：单次调用覆盖一个样本的全部非空字段（可注入传输，与抽取模型解耦）。"""
+class FieldVerifier(StructuredPassClient):
+    """核验层：单次调用覆盖一个样本的全部非空字段（可注入传输，与抽取模型解耦）。
+
+    骨架（调用组装/解析/重试/缓存主循环）在引擎 evals._judge_client.
+    StructuredPassClient（票 #39「一个引擎两个 adapter」），本类只声明核验层
+    差异面；核验层无矛盾概念（CONTRADICTION=None → 纯重试）。
+    """
+
+    LAYER = "核验层"
+    ENTRY_LABEL = "核验条目"
+    RESPONSE_ERROR = VerifierUnavailableError
+    VALIDATE_ITEM = staticmethod(_validate_verifier_item)
+    SYSTEM_PROMPT = staticmethod(_verifier_system_prompt)
+    FORMAT_SCHEMA = staticmethod(verifier_format_schema)
+    SECTION_HEADER = _VERIFIER_SECTION_HEADER
+    RENDER_ITEM = staticmethod(_render_verifier_item)
+    PROMPT_VERSION = VERIFIER_PROMPT_VERSION
+    TIMEOUT_S = VERIFIER_TIMEOUT_S
+    ATTEMPTS = VERIFIER_ATTEMPTS
 
     def __init__(
         self,
@@ -259,11 +274,8 @@ class FieldVerifier:
         transport: ChatCallable | None = None,
         timeout_s: float | None = None,
     ) -> None:
-        self.model = model
-        self.base_url = base_url
-        self.transport = transport
-        self._timeout_s = timeout_s
-        self.call_count = 0
+        super().__init__(model=model, base_url=base_url, transport=transport,
+                         timeout_s=timeout_s)
 
     def verify_sample(self, items: list[dict], segments: list[dict]) -> dict[str, dict]:
         """一次核验调用 → {field_key: 核验条目}（请求的字段键必须恰好各有一条）。
@@ -271,45 +283,7 @@ class FieldVerifier:
         请求外的未知条目忽略；缺条目/重复条目/形态不合法抛 VerifierUnavailableError
         （由上层重试，再失败中止整批）。
         """
-        if not items:
-            return {}
-        if self.transport is None:
-            self.transport = default_transport(
-                self.base_url, self._timeout_s or VERIFIER_TIMEOUT_S
-            )
-        system_prompt = _verifier_system_prompt()
-        kwargs: dict[str, Any] = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": _verifier_user_prompt(items, segments, len(system_prompt)),
-                },
-            ],
-            "format": verifier_format_schema(),
-            "options": {"temperature": 0},
-            # think=False 关思考提速。**与 ADR-0006 附注相左，按核验场景证据维持**
-            # （对照与证据同 score_semantic 判定层的 ADR 冲突注）：附注告诫的是
-            # 抽取场景的 think=False+format 组合风险；核验场景证据面不同——#19
-            # （qwen3:8b）2/2 安全 + 本门控 verify-v1/verify-v2 两臂 35B 核验
-            # （各 20 样本批）零 format 破坏。Ollama 升级后若核验输出解析失败率
-            # 抬头，按该注重开组合决策。
-            "think": False,
-        }
-        self.call_count += 1
-        response = self.transport(**kwargs)
-        return self._parse_response(response, [item["field_key"] for item in items])
-
-    @staticmethod
-    def _parse_response(response: Any, expected_keys: list[str]) -> dict[str, dict]:
-        # 信封解析（消息口吻「核验层/核验条目」）走共享底座；逐条防御式校验
-        # （双维布尔/理由非空）是核验层特有，留在本模块。
-        return parse_fields_response(
-            response, expected_keys,
-            layer="核验层", entry_label="核验条目",
-            error=VerifierUnavailableError, validate_item=_validate_verifier_item,
-        )
+        return self.call_sample(items, segments)
 
 
 # ---- 核验条目派生与缓存 ----
@@ -332,18 +306,9 @@ def build_verifier_items(product: dict) -> list[dict]:
     return items
 
 
-# 样本级缓存键与重试骨架走共享底座 evals._judge_client（键值/语义与抽离前逐字节
-# 一致：cache_key 以 VERIFIER_PROMPT_VERSION 参与；失败重试一次再失败由上层中止）。
-
-
-def _verify_with_retry(
-    verifier: FieldVerifier, items: list[dict], segments: list[dict]
-) -> dict[str, dict]:
-    return call_with_retry(
-        lambda: verifier.verify_sample(items, segments),
-        attempts=VERIFIER_ATTEMPTS,
-        on_error=lambda exc: logger.warning("核验调用失败（将重试）：%s", exc),
-    )
+# 样本级缓存（统一多版本分区格式，旧单版本格式读入即迁移）与重试语义在引擎
+# evals._judge_client（VersionedResponseCache / run_pass / retry_sample）——核验层
+# 的幂等缓存主循环与纯重试不再与判定层各抄一份（票 #39）。
 
 
 # ---- 门控主流程：读源 run → 判定 → 写门控新 run 目录 ----
@@ -433,32 +398,27 @@ def gate_run(
     _check_out_dir_reusable(out_dir, manifest, source_dir)
 
     cache_path = out_dir / VERIFIER_CACHE_FILENAME
-    cached_entries = _load_cache(cache_path, refresh)
+    cache = VersionedResponseCache(cache_path, VERIFIER_PROMPT_VERSION, refresh=refresh)
     products = rundir.products
 
-    # 核验阶段（不落盘）：逐样本单次调用覆盖全部非空字段
-    judged: dict[str, dict[str, dict]] = {}
-    cache_out: dict[str, dict] = {}
-    for product in products:
-        items = build_verifier_items(product)
-        if not items:
-            continue
-        sample_id = product["sample_id"]
-        key = cache_key(VERIFIER_PROMPT_VERSION, verifier.model, sample_id, items,
-                        product.get("segments") or [])
-        hit = cached_entries.get(sample_id)
-        if isinstance(hit, dict) and hit.get("key") == key:
-            judged[sample_id] = hit["response"]
-            cache_out[sample_id] = hit
-            continue
-        try:
-            response = _verify_with_retry(verifier, items, product.get("segments") or [])
-        except Exception as exc:
-            raise VerifierUnavailableError(
-                f"核验器不可用（已重试一次，门控中止、未写产物）：{exc}"
-            ) from exc
-        judged[sample_id] = response
-        cache_out[sample_id] = {"key": key, "response": response}
+    # 核验阶段（不落盘）：逐样本单次调用覆盖全部非空字段——幂等缓存主循环与重试
+    # 在引擎 run_pass / retry_sample；失败处置钩子声明核验器语义：中止整批（比
+    # 静默产出「未门控却自称门控」的目录安全），不写缓存（可重试）。
+    def abort_batch(sample_id: str, exc: Exception) -> str:
+        raise VerifierUnavailableError(
+            f"核验器不可用（已重试一次，门控中止、未写产物）：{exc}"
+        ) from exc
+
+    outcome = run_pass(
+        verifier,
+        (
+            (p["sample_id"], build_verifier_items(p), p.get("segments") or [])
+            for p in products
+        ),
+        cache=cache,
+        on_sample_failure=abort_batch,
+    )
+    judged = outcome.judged
 
     # 写阶段：全新门控目录（重做时先整体移除既有门控产物——已验证是本源的门控输出）
     if out_dir.exists():
@@ -560,10 +520,10 @@ def gate_run(
     }
     dump_json(out_dir / GATE_JSON_FILENAME, payload)
     (out_dir / GATE_MD_FILENAME).write_text(render_gate_markdown(payload), encoding="utf-8")
-    dump_json(cache_path, {
-        "prompt_version": VERIFIER_PROMPT_VERSION,
-        "entries": cache_out,
-    })
+    # 核验缓存最后落盘（产物全部写完后；force：门控产物目录恒带缓存文件，即使
+    # 零条目——沿用核验层原语义），统一多版本分区格式（旧单版本格式已在读入时
+    # 迁移，见引擎 VersionedResponseCache）。
+    cache.flush(force=True)
     return payload
 
 
@@ -586,19 +546,6 @@ def _check_out_dir_reusable(out_dir: Path, manifest: dict, source_dir: Path) -> 
         raise FileExistsError(
             f"门控输出目录已存在且不是源 run {manifest['run_id']} 的门控产物：{out_dir}"
         )
-
-
-def _load_cache(cache_path: Path, refresh: bool) -> dict[str, dict]:
-    if refresh or not cache_path.is_file():
-        return {}
-    try:
-        cache = json.loads(cache_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
-    if isinstance(cache, dict) and cache.get("prompt_version") == VERIFIER_PROMPT_VERSION \
-            and isinstance(cache.get("entries"), dict):
-        return cache["entries"]
-    return {}
 
 
 def _rules_doc() -> dict:
