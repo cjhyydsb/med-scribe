@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import threading
 
+import pytest
+
 from app.extraction import DRAFT_FIELD_KEYS, Draft, DraftFieldValue
 
 from conftest import wait_for_status
@@ -132,5 +134,40 @@ def test_anchor_pointing_to_missing_segment_fails_instead_of_fabricating(make_cl
         body = wait_for_status(client, cid, {"failed"})
 
     assert body["status"] == "failed"
-    assert "锚点" in body["error_message"]
+    # 锚点红线口径逐字钉死（#38 统一锚点有效性循环前后不变）
+    assert body["error_message"] == (
+        "初稿生成失败：字段 chief_complaint 的锚点指向不存在的转写分段：[999]"
+    )
     assert body["draft"] is None
+
+
+def test_check_draft_anchor_message_sorted_and_deduplicated():
+    """红线校验消息形态钉死：缺失编号升序（#38 统一前先钉）。
+
+    直接调用 _check_draft（静态方法）钉住产品侧口径：多个缺失编号升序排列、
+    首个违例字段即抛；锚点有效性循环统一来源后此断言不变。重复锚点在
+    契约层即被 uniqueItems 拒绝，到不了锚点循环（先 schema 后锚点）。
+    """
+    from app.extraction import TranscriptSegmentWithId
+    from app.service import ConsultationService
+
+    draft = Draft(
+        {
+            "chief_complaint": DraftFieldValue(
+                text="咳嗽1周", anchor_segment_ids=(7, 1000, 999)
+            ),
+            **{
+                key: None
+                for key in DRAFT_FIELD_KEYS
+                if key != "chief_complaint"
+            },
+        }
+    )
+    segments = [
+        TranscriptSegmentWithId(id=7, speaker="患者", start_ms=0, end_ms=100, text="咳嗽"),
+    ]
+    with pytest.raises(
+        ValueError,
+        match=r"^字段 chief_complaint 的锚点指向不存在的转写分段：\[999, 1000\]$",
+    ):
+        ConsultationService._check_draft(draft, segments)

@@ -228,12 +228,28 @@ def test_check_contract_flags_unknown_anchor_and_key_loss():
     draft["chief_complaint"] = {"text": "咳嗽3天", "anchor_segment_ids": [99]}
     contract = check_contract(draft, SEGMENTS)
     assert contract["anchors"]["ok"] is False
-    assert any("不存在的转写分段" in err for err in contract["anchors"]["errors"])
+    # 锚点错误明细逐字钉死（落盘格式冻结，#38 统一有效性循环前后不变）
+    assert contract["anchors"]["errors"] == [
+        "chief_complaint: 锚点指向不存在的转写分段 [99]"
+    ]
 
     broken = dict(draft)
     broken.pop("diagnosis")  # 键不完整 → null 语义错误
     broken["chief_complaint"] = {"text": "咳嗽3天", "anchor_segment_ids": [1]}
     assert check_contract(broken, SEGMENTS)["null_semantics"]["ok"] is False
+
+
+def test_check_contract_anchor_errors_per_field_in_payload_order():
+    """锚点错误明细口径钉死（#38 统一前先钉）：逐字段一条、字段原序、
+    编号排序；同字段多缺失编号的排序结果与历史口径逐字节一致。"""
+    draft = {key: None for key in DRAFT_FIELD_KEYS}
+    draft["chief_complaint"] = {"text": "咳嗽3天", "anchor_segment_ids": [99, 1, 98]}
+    draft["diagnosis"] = {"text": "上感", "anchor_segment_ids": [97]}
+    contract = check_contract(draft, SEGMENTS)
+    assert contract["anchors"]["errors"] == [
+        "chief_complaint: 锚点指向不存在的转写分段 [98, 99]",
+        "diagnosis: 锚点指向不存在的转写分段 [97]",
+    ]
 
 
 def test_anchor_stats_view_counts_all_null_and_full_drafts():
