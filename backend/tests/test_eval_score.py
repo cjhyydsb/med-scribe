@@ -23,87 +23,10 @@ from evals.score import (
     score_run,
     write_scores,
 )
+from eval_run_fixture import build_run_dir, dump, make_product, value
 
-# ---------- 夹具：手工构造 T3 产物形态的 run 目录 ----------
-
-
-def dump(path: Path, payload: dict) -> None:
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-
-
-def value(text: str) -> dict:
-    """初稿字段值（锚点内容与评分无关，占位即可）。"""
-    return {"text": text, "anchor_segment_ids": [1]}
-
-
-def make_product(
-    sample_id: str,
-    *,
-    draft: dict | None,
-    gold_report: dict | None,
-    disease: str = "小儿咳嗽",
-    status: str = "draft_ready",
-) -> dict:
-    """T3 逐样本 JSON 的最小完整形态（键集与 evals.run.run_sample 对齐）。"""
-    return {
-        "sample_id": sample_id,
-        "source_id": "00000001",
-        "disease": disease,
-        "run_id": "run-test",
-        "impl": "fake",
-        "model": None,
-        "base_url": None,
-        "consultation_id": "c1",
-        "status": status,
-        "error": None if status == "draft_ready" else "初稿生成失败：模型服务不可用",
-        "durations_ms": {"upload_to_draft_ready": 1.0},
-        "segments": [{"id": 1, "speaker": "患者", "start_ms": 0, "end_ms": 10, "text": "咳嗽三天"}],
-        "draft": draft,
-        "contract": None,
-        "anchor_stats": None,
-        "fabrication_check": [],
-        "gold": (
-            {"id": sample_id, "source_id": "00000001", "disease": disease, "report": gold_report}
-            if gold_report is not None
-            else None
-        ),
-        "first_sample_walk": None,
-    }
-
-
-def build_run_dir(tmp_path: Path, products: list[dict], run_id: str = "run-test") -> Path:
-    """把产物列表组装成 run 目录：run.json（枚举入口）+ 逐样本 JSON。"""
-    run_dir = tmp_path / run_id
-    run_dir.mkdir(parents=True)
-    entries = []
-    for product in products:
-        dump(run_dir / f"{product['sample_id']}.json", product)
-        entries.append(
-            {
-                "sample_id": product["sample_id"],
-                "status": product["status"],
-                "contract_valid": None,
-                "result_file": f"{product['sample_id']}.json",
-                "pdf_file": None,
-            }
-        )
-    dump(
-        run_dir / "run.json",
-        {
-            "run_id": run_id,
-            "created_at": "2026-10-02T12:00:00",
-            "impl": "fake",
-            "model": None,
-            "base_url": None,
-            "scripts_dir": "evals/data/scripts",
-            "gold_dir": "evals/data/gold",
-            "sample_count": len(products),
-            "samples": entries,
-        },
-    )
-    return run_dir
+# ---------- 夹具：手写小型 run 目录（共享母版，假件场景）----------
+# make_product / build_run_dir / dump / value 收敛在 eval_run_fixture（票 #33）。
 
 
 def field_of(payload: dict, sample_id: str, field_key: str) -> dict:

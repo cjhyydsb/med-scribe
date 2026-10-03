@@ -18,7 +18,6 @@ from pathlib import Path
 import pytest
 
 import evals.verify_gate as verify_gate
-from evals.run import build_fabrication_check, check_contract
 from evals.score import score_run as v1_score_run
 from evals.score_semantic import score_run_semantic
 from evals.verify_gate import (
@@ -30,17 +29,18 @@ from evals.verify_gate import (
     verifier_format_schema,
 )
 
-# ---------- 夹具：run 目录（抄 test_eval_score 母版）与 mock 判定传输 ----------
+# ---------- 夹具：run 目录共享母版（真件场景包装，派生块填好）与 mock 判定传输 ----------
 
+from eval_run_fixture import (
+    OLLAMA_RUN_META,
+    build_run_dir as _build_run_dir,
+    dump,
+    make_product as _make_product,
+    value,
+)
 
-def dump(path: Path, payload: dict) -> None:
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-
-
-def value(text: str, anchors: list[int] | None = None) -> dict:
-    return {"text": text, "anchor_segment_ids": anchors or [1]}
+#: 核验门场景元信息：真件母版改 run_id（门控产物溯源断言引用 run-gatetest）。
+GATE_RUN_META = {**OLLAMA_RUN_META, "run_id": "run-gatetest"}
 
 
 def make_product(
@@ -51,79 +51,18 @@ def make_product(
     disease: str = "小儿腹泻",
     status: str = "draft_ready",
 ) -> dict:
-    return {
-        "sample_id": sample_id,
-        "source_id": "00000001",
-        "disease": disease,
-        "run_id": "run-gatetest",
-        "impl": "ollama",
-        "model": "qwen3.6:35b-a3b",
-        "base_url": "http://127.0.0.1:11434",
-        "consultation_id": "c1",
-        "status": status,
-        "error": None if status == "draft_ready" else "初稿生成失败：模型服务不可用",
-        "durations_ms": {"upload_to_draft_ready": 1.0},
-        "segments": [
-            {"id": 1, "speaker": "医生", "start_ms": 0, "end_ms": 10, "text": "孩子怎么不舒服？"},
-            {"id": 2, "speaker": "患者", "start_ms": 10, "end_ms": 30,
-             "text": "又吐又泻了三天，晚上厉害，还有点发烧。"},
-        ],
-        "draft": draft,
-        "contract": None,
-        "anchor_stats": None,
-        "fabrication_check": [],
-        "gold": (
-            {"id": sample_id, "source_id": "00000001", "disease": disease, "report": gold_report}
-            if gold_report is not None
-            else None
-        ),
-        "first_sample_walk": None,
-    }
+    return _make_product(
+        sample_id, draft=draft, gold_report=gold_report, disease=disease,
+        status=status, run_meta=GATE_RUN_META,
+    )
 
 
 def build_run_dir(tmp_path: Path, products: list[dict], run_id: str = "run-gatetest") -> Path:
-    run_dir = tmp_path / run_id
-    run_dir.mkdir(parents=True)
-    entries = []
-    for product in products:
-        if product["status"] == "draft_ready" and product["draft"] is not None:
-            # 与真实跑批产物同形：契约/编造核对清单/锚点计数在源 run 里已填好
-            product["contract"] = check_contract(product["draft"], product["segments"])
-            product["fabrication_check"] = build_fabrication_check(
-                product["draft"], product["segments"]
-            )
-            product["anchor_stats"] = {
-                "segment_count": len(product["segments"]),
-                "nonempty_field_count": sum(
-                    1 for v in product["draft"].values() if v is not None
-                ),
-                "null_field_count": sum(1 for v in product["draft"].values() if v is None),
-            }
-        dump(run_dir / f"{product['sample_id']}.json", product)
-        entries.append(
-            {
-                "sample_id": product["sample_id"],
-                "status": product["status"],
-                "contract_valid": None,
-                "result_file": f"{product['sample_id']}.json",
-                "pdf_file": None,
-            }
-        )
-    dump(
-        run_dir / "run.json",
-        {
-            "run_id": run_id,
-            "created_at": "2026-10-03T12:00:00",
-            "impl": "ollama",
-            "model": "qwen3.6:35b-a3b",
-            "base_url": "http://127.0.0.1:11434",
-            "scripts_dir": "evals/data/scripts",
-            "gold_dir": "evals/data/gold",
-            "sample_count": len(products),
-            "samples": entries,
-        },
+    """源 run 目录：派生块（contract/fabrication_check/anchor_stats）与真实跑批
+    产物同形填好（fill_derived），由共享母版经 run_dir 派生视图产出。"""
+    return _build_run_dir(
+        tmp_path, products, run_meta=GATE_RUN_META, run_id=run_id, fill_derived=True
     )
-    return run_dir
 
 
 class FakeResponse:

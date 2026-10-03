@@ -67,7 +67,6 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from app.contracts import draft_field_labels
 from app.extraction import DRAFT_FIELD_KEYS
 from app.extractor_factory import DEFAULT_BASE_URL, DEFAULT_MODEL
 from evals import _judge_client
@@ -81,6 +80,7 @@ from evals._judge_client import (
     parse_fields_response,
 )
 from evals.output import dump_json, md_cell
+from evals.run_dir import FIELD_LABELS, RunDir
 from evals.score import (
     EMPTY_GOLD_TEXTS,
     GOLD_KEY_TO_FIELD,
@@ -95,10 +95,8 @@ from evals.score import (
 
 logger = logging.getLogger(__name__)
 
-#: 字段中文名（与 evals.score 同源，契约 description 派生，ADR-0008）。
-FIELD_LABELS = draft_field_labels()
-
-#: 判定层 verdict 词汇与档位枚举（与 v1 确定判同词表）。
+#: 判定层 verdict 词汇与档位枚举（与 v1 确定判同词表）。字段中文名经
+#: evals.run_dir 取（契约 description 派生，ADR-0008 单一来源，四读方共用）。
 JUDGE_VERDICTS = (VERDICT_HIT, VERDICT_PARTIAL, VERDICT_MISS)
 
 # ---- 编造严重度（npj Dig Med 2025 Tortus 传统：major / minor / none） ----
@@ -589,7 +587,7 @@ def _call_with_retry(
 
 
 def score_run_semantic(
-    run_dir: Path, *, judge: SemanticJudge | None = None, refresh_judge: bool = False
+    run_dir: Path | RunDir, *, judge: SemanticJudge | None = None, refresh_judge: bool = False
 ) -> dict:
     """读 run 目录 → v2 评分载荷（v1 确定层原样复用 + 判定层语义档）。
 
@@ -598,14 +596,11 @@ def score_run_semantic(
     为仅确定层。两种降级都显式落在 judge_status（不静默）。幂等：判定响应缓存于
     run 目录（按 prompt 版本分区），重复运行产物逐字节一致（缓存命中时零模型调用）。
     """
-    run_dir = Path(run_dir)
+    run_dir = run_dir if isinstance(run_dir, RunDir) else RunDir.open(run_dir)
+    # 读侧经 RunDir（四读方同一缝）：v1 确定层与判定条目派生共用同一实例的
+    # 清单与产物缓存——评分链路单次 I/O（此前 v1 读一遍、判定条目再读一遍）。
     v1 = score_run(run_dir)  # v1 确定层：判定逻辑与产物逐字节不变
-    manifest = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
-    products = []
-    for entry in manifest.get("samples", []):
-        products.append(
-            json.loads((run_dir / entry["result_file"]).read_text(encoding="utf-8"))
-        )
+    products = run_dir.products
 
     # 判定条目派生（对齐 v1 samples 顺序）
     plans: list[tuple[dict, dict, list[dict], set[str]]] = []
@@ -615,7 +610,7 @@ def score_run_semantic(
         else:
             plans.append((v1_sample, product, *build_judge_items(product)))
 
-    cache_path = run_dir / JUDGE_CACHE_FILENAME
+    cache_path = run_dir.path / JUDGE_CACHE_FILENAME
     cached_entries: dict[str, dict] = {}
     if judge is not None and not refresh_judge and cache_path.is_file():
         # 版本隔离：只读当前 prompt 版本分区（旧版本条目保留在文件里不复用）

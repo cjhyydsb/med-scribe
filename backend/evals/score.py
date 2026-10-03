@@ -46,17 +46,12 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 from pathlib import Path
 
-from app.contracts import draft_field_labels
 from app.extraction import DRAFT_FIELD_KEYS
 from evals.output import dump_json, md_cell
-
-#: 字段中文名：契约 schema description 的派生视图（ADR-0008 唯一源，
-#: 经 app.contracts.draft_field_labels 取，不手抄 pdf_export 的旧映射）。
-FIELD_LABELS = draft_field_labels()
+from evals.run_dir import FIELD_LABELS, RunDir
 
 #: gold 报告中文键 → 初稿字段键（六字段自动比对映射）。
 GOLD_KEY_TO_FIELD: dict[str, str] = {
@@ -539,29 +534,21 @@ def rules_doc() -> dict:
     }
 
 
-def score_run(run_dir: Path) -> dict:
-    """读 run 目录（run.json 枚举 + 逐样本 JSON）→ 完整评分载荷（纯函数，幂等）。"""
-    run_dir = Path(run_dir)
-    manifest_path = run_dir / "run.json"
-    if not manifest_path.is_file():
-        raise FileNotFoundError(
-            f"run 目录缺少 run.json：{run_dir}（应指向 evals.run 产出的 <out>/<run_id> 目录）"
-        )
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+def score_run(run_dir: Path | RunDir) -> dict:
+    """读 run 目录（run.json 枚举 + 逐样本 JSON）→ 完整评分载荷（纯函数，幂等）。
 
-    samples: list[dict] = []
-    for entry in manifest.get("samples", []):
-        result_path = run_dir / entry["result_file"]
-        if not result_path.is_file():
-            raise FileNotFoundError(f"样本产物缺失：{result_path}")
-        product = json.loads(result_path.read_text(encoding="utf-8"))
-        samples.append(score_sample(product))
+    读侧经 evals.run_dir.RunDir（四读方同一缝）：传 Path 时打开目录，传已打开的
+    RunDir 时复用其清单与产物缓存（语义评分链路单次 I/O 的载体）。
+    """
+    rundir = run_dir if isinstance(run_dir, RunDir) else RunDir.open(run_dir)
+    manifest = rundir.manifest
+    samples = [score_sample(product) for product in rundir.iter_products()]
 
     return {
         "run_id": manifest.get("run_id"),
         "source": {
             "run_id": manifest.get("run_id"),
-            "run_dir": str(run_dir),
+            "run_dir": str(rundir.path),
             "created_at": manifest.get("created_at"),
             "impl": manifest.get("impl"),
             "model": manifest.get("model"),
