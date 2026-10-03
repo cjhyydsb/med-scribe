@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app.audio import AudioNamer, consultation_id_namer
 from app.config import AppConfig
 from app.db import Database
 from app.extraction import Extractor
@@ -18,7 +19,12 @@ from app.service import ConsultationService
 from app.transcription import Transcriber
 
 
-def create_app(config: AppConfig, transcriber: Transcriber, extractor: Extractor) -> FastAPI:
+def create_app(
+    config: AppConfig,
+    transcriber: Transcriber,
+    extractor: Extractor,
+    audio_namer: AudioNamer = consultation_id_namer,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         config.audio_dir.mkdir(parents=True, exist_ok=True)
@@ -35,7 +41,7 @@ def create_app(config: AppConfig, transcriber: Transcriber, extractor: Extractor
 
     app.state.config = config
     app.state.db = Database(config.db_path)
-    app.state.service = ConsultationService(config, app.state.db, transcriber, extractor)
+    app.state.service = ConsultationService(config, app.state.db, transcriber, extractor, audio_namer)
     app.include_router(api_router)
     return app
 

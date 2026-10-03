@@ -8,7 +8,12 @@ import wave
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
+from app.config import AppConfig
+from app.fake_extractor import FakeExtractor
+from app.fake_transcriber import FakeTranscriber
+from app.main import create_app
 from app.transcription import TranscriptSegment
 
 
@@ -323,3 +328,57 @@ def test_list_shows_history_newest_first(make_client):
     assert [item["id"] for item in lst] == [second["id"], first["id"]]
     assert {item["audio_file_name"] for item in lst} == {"第一次问诊.wav", "第二次问诊.wav"}
     assert all(item["status"] == "draft_ready" for item in lst)
+
+
+# ---------- 音频命名策略：可注入缝，默认 <问诊id>.<ext>（#34） ----------
+
+
+def test_upload_default_naming_is_consultation_id_ext(make_client, tmp_path):
+    """默认命名守卫：不注入策略时落盘文件名恰为 <问诊id>.<ext>。"""
+    with make_client() as client:
+        upload = client.post(
+            "/api/consultations",
+            files={"file": ("问诊录音.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        wait_for_status(client, upload["id"], {"draft_ready"})
+
+    assert [p.name for p in (tmp_path / "audio").iterdir()] == [f"{upload['id']}.wav"]
+
+
+def test_upload_accepts_injected_audio_namer(tmp_path):
+    """可注入缝：create_app 接受命名策略，落盘名随之；展示名/状态机照旧。"""
+
+    def dated_namer(consultation_id: str, display_name: str, ext: str) -> str:
+        return f"2026-10-03-{consultation_id}{ext}"
+
+    config = AppConfig(
+        db_path=tmp_path / "med-scribe-test.db", audio_dir=tmp_path / "audio"
+    )
+    app = create_app(config, FakeTranscriber(), FakeExtractor(), audio_namer=dated_namer)
+    with TestClient(app) as client:
+        upload = client.post(
+            "/api/consultations",
+            files={"file": ("问诊录音.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        body = wait_for_status(client, upload["id"], {"draft_ready"})
+
+    assert body["audio_file_name"] == "问诊录音.wav"  # 展示名不因策略改变
+    saved = [p.name for p in (tmp_path / "audio").iterdir()]
+    assert saved == [f"2026-10-03-{upload['id']}.wav"]
+
+
+def test_injected_audio_namer_still_validates_magic(tmp_path):
+    """命名策略不旁路校验：注入策略后坏音频照样 400，零落盘。"""
+    config = AppConfig(
+        db_path=tmp_path / "med-scribe-test.db", audio_dir=tmp_path / "audio"
+    )
+    app = create_app(config, FakeTranscriber(), FakeExtractor(), audio_namer=lambda *a: "x.wav")
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/consultations",
+            files={"file": ("问诊.wav", b"not audio at all", "audio/wav")},
+        )
+
+    assert resp.status_code == 400
+    assert "损坏" in resp.json()["detail"]
+    assert not (tmp_path / "audio").exists() or list((tmp_path / "audio").iterdir()) == []
