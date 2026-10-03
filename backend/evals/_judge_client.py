@@ -58,8 +58,8 @@ from pathlib import Path
 from typing import Any, Callable, ClassVar, Iterable, NamedTuple
 
 from app.extraction import DRAFT_FIELD_KEYS
+from evals.gold import normalize_text
 from evals.output import dump_json
-from evals.score import normalize_text
 
 logger = logging.getLogger(__name__)
 

@@ -1,6 +1,6 @@
 """跑批产物（Run Artifacts）的读侧、派生视图与写侧：产物形状的读与写权威唯一（票 #33 / #35 / spec #31）。
 
-四个读方——第一口径评分（evals.score）、语义评分（evals.score_semantic）、
+四个读方——第一口径评分（evals.score）、第二口径评分（evals.score_semantic）、
 核验门（evals.verify_gate）、跑批报告渲染（evals.run.render_report）——全部经
 本模块读取跑批产物：RunDir.open 打开既有目录（run.json 运行清单），iter_products
 按清单顺序迭代逐样本产物；核验门对跑批编排器（evals.run）的回读 import 就此消失

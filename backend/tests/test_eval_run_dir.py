@@ -1,6 +1,6 @@
 """RunDir 读侧与派生视图（evals.run_dir）测试：票 #33 / spec #31。
 
-被测缝（跑批产物四读方——第一口径评分/语义评分/核验门/跑批报告渲染——共同的读缝）：
+被测缝（跑批产物四读方——第一口径评分/第二口径评分/核验门/跑批报告渲染——共同的读缝）：
 - RunDir.open —— 打开既有 run 目录；清单缺失统一报错口径（消息单一来源）
 - iter_products / products / read_product —— 按清单顺序迭代、读逐样本产物、
   缺失产物报错；同一实例单次 I/O（重复访问零重复读盘）
@@ -263,7 +263,7 @@ def test_anchor_stats_view_counts_all_null_and_full_drafts():
 
 
 def test_missing_manifest_error_shared_by_score_semantic_and_gate(tmp_path):
-    """统一报错口径：第一口径评分 / 语义评分 / 核验门对清单缺失报同一消息
+    """统一报错口径：第一口径评分 / 第二口径评分 / 核验门对清单缺失报同一消息
     （RunDir.open 单源；此前 verify_gate 自带第二套文案）。"""
     from evals.score import score_run
     from evals.score_semantic import score_run_semantic
@@ -289,7 +289,7 @@ def test_missing_manifest_error_shared_by_score_semantic_and_gate(tmp_path):
 
 
 def test_score_run_semantic_reads_products_once(tmp_path, monkeypatch):
-    """评分链路单次 I/O：语义评分每个产物文件只读盘一遍（此前 v1 确定层一遍 +
+    """评分链路单次 I/O：第二口径评分每个产物文件只读盘一遍（此前 v1 确定层一遍 +
     判定条目派生再全量读一遍）。"""
     from eval_run_fixture import build_run_dir, make_product
     from evals.score_semantic import score_run_semantic

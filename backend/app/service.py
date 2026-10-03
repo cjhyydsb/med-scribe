@@ -162,5 +162,8 @@ class ConsultationService:
             },
             {seg.id for seg in segments},
         )
-        for key, missing in missing_by_field.items():
+        # 违例即抛且只抛首条（产品侧口径：任一违例字段即 failed，消息取首项）；
+        # 无违例时不抛，正常落 draft。
+        if missing_by_field:
+            key, missing = next(iter(missing_by_field.items()))
             raise ValueError(f"字段 {key} 的锚点指向不存在的转写分段：{sorted(missing)}")

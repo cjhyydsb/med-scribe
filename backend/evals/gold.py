@@ -222,6 +222,24 @@ def empty_verdict_counts() -> dict[str, int]:
     return {verdict: 0 for verdict in VERDICTS}
 
 
+def _rate_stats_block(counts: dict[str, int]) -> dict:
+    """counts → counts/valid/hit_rate/hit_partial_rate 尾段（键序冻结，单处实现）。
+
+    field_stats（行级计数）与 overall_stats（样本级 counts 汇总）的公共尾段：
+    有效评分数 = 命中+部分+错 三档之和；无有效评分时两率为 None。调用方在其
+    前并键（field_stats 的 label）或其后并键（extra 钩子 / 口径特有总数）。
+    """
+    valid = counts[VERDICT_HIT] + counts[VERDICT_PARTIAL] + counts[VERDICT_MISS]
+    return {
+        "counts": counts,
+        "valid": valid,
+        "hit_rate": round(counts[VERDICT_HIT] / valid, 4) if valid else None,
+        "hit_partial_rate": (
+            round((counts[VERDICT_HIT] + counts[VERDICT_PARTIAL]) / valid, 4) if valid else None
+        ),
+    }
+
+
 def field_stats(
     rows: list[dict],
     field_key: str,
@@ -230,21 +248,13 @@ def field_stats(
 ) -> dict:
     """一组同名字段的判定结果 → 计数 + 有效评分数 + 命中率（无有效评分时为 None）。
 
-    骨架产出 label/counts/valid/hit_rate/hit_partial_rate 五键（键序冻结）；
+    骨架产出 label/counts/valid/hit_rate/hit_partial_rate 五键（键序冻结；
+    counts 之后的尾段与 overall_stats 同源，见 _rate_stats_block）；
     口径特有统计经 extra 钩子并入尾部（v1 的编造条目数、v2 的判定层档位数），
     不在骨架内分支。调用方传入的 rows 只需带 verdict 键（extra 自取所需键）。
     """
     counts = {verdict: sum(1 for f in rows if f["verdict"] == verdict) for verdict in VERDICTS}
-    valid = counts[VERDICT_HIT] + counts[VERDICT_PARTIAL] + counts[VERDICT_MISS]
-    stats: dict = {
-        "label": FIELD_LABELS[field_key],
-        "counts": counts,
-        "valid": valid,
-        "hit_rate": round(counts[VERDICT_HIT] / valid, 4) if valid else None,
-        "hit_partial_rate": (
-            round((counts[VERDICT_HIT] + counts[VERDICT_PARTIAL]) / valid, 4) if valid else None
-        ),
-    }
+    stats: dict = {"label": FIELD_LABELS[field_key], **_rate_stats_block(counts)}
     if extra is not None:
         stats.update(extra(rows))
     return stats
@@ -292,18 +302,9 @@ def sample_totals(samples: list[dict]) -> dict:
 def overall_stats(samples: list[dict]) -> dict:
     """全局口径骨架：样本级 counts 汇总 + 有效评分数 + 命中率/命中+部分率。
 
-    键序冻结（counts/valid/hit_rate/hit_partial_rate）；口径特有总数（如 v1 的
-    编造条目数）由调用方在其上并入，不在骨架内分支。
+    键序冻结（counts/valid/hit_rate/hit_partial_rate，尾段与 field_stats 同源，
+    见 _rate_stats_block）；口径特有总数（如 v1 的编造条目数）由调用方在其上
+    并入，不在骨架内分支。
     """
     counts = {verdict: sum(s["counts"][verdict] for s in samples) for verdict in VERDICTS}
-    valid = counts[VERDICT_HIT] + counts[VERDICT_PARTIAL] + counts[VERDICT_MISS]
-    return {
-        "counts": counts,
-        "valid": valid,
-        "hit_rate": round(counts[VERDICT_HIT] / valid, 4) if valid else None,
-        "hit_partial_rate": (
-            round((counts[VERDICT_HIT] + counts[VERDICT_PARTIAL]) / valid, 4)
-            if valid
-            else None
-        ),
-    }
+    return _rate_stats_block(counts)

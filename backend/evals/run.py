@@ -53,7 +53,7 @@
                                     （编辑→定稿→导出链路记录），其余样本为 null
 
 读侧：打开既有目录 / 按清单迭代 / 读逐样本产物 / 三种派生视图经 evals.run_dir
-（票 #33，四个读方——评分、语义评分、核验门、报告渲染——同一缝）。
+（票 #33，四个读方——评分、第二口径评分、核验门、报告渲染——同一缝）。
 写侧：新建 run 目录、清单条目与逐样本产物落盘同样经 evals.run_dir
 （票 #35：RunDir.create / write_product / write_manifest + new_product /
 manifest_entry——产物形状的读与写权威唯一，编排器不再内联构造）。

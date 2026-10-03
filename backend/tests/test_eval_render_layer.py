@@ -1,7 +1,7 @@
 """渲染层收敛（票 #40 / spec #31）的回归钉与结构守卫：报告退化为数据声明。
 
 切片 0：冻结母版——四个报告渲染器（跑批报告 evals.run.render_report / 第一口径
-评分 evals.score.render_markdown / 语义评分 evals.score_semantic.render_v2_markdown /
+评分 evals.score.render_markdown / 第二口径评分 evals.score_semantic.render_v2_markdown /
 核验门 evals.verify_gate.render_gate_markdown）对固定夹具输入的报告产物，与
 重构前（integration/spec-31 @ f0050ef）实算的母版逐字节一致（tmp 路径归一为
 ``<tmp>``）。四类报告各带空表哨兵分支的空形态母版（编造条目 / 幻觉条目 /
@@ -531,7 +531,7 @@ def test_scores_md_byte_identical_to_frozen_master(tmp_path: Path):
 
 
 def test_scores_v2_md_byte_identical_to_frozen_master(tmp_path: Path):
-    """语义评分（scores-v2.md）：三口径并列 headline / 判定层明细 / 幻觉条目。"""
+    """第二口径评分（scores-v2.md）：三口径并列 headline / 判定层明细 / 幻觉条目。"""
     run_dir = build_v2_dir(tmp_path, v2_products())
     payload = score_run_semantic(run_dir, judge=make_judge(contents=[j1_judge_response()]))
     assert render_v2_markdown(payload).replace(str(tmp_path), "<tmp>") == PIN_SCORES_V2_MD

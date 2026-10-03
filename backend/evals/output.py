@@ -6,7 +6,7 @@ run.py 渲染为空串、score.py 渲染为「（null）」），收敛到本模
 （对话未提及，ADR-0004）与空字符串含义不同，显式标注比空白单元格可读。
 
 票 #40（spec #31）把四个报告渲染器（跑批报告 evals.run / 第一口径评分
-evals.score / 语义评分 evals.score_semantic / 核验门 evals.verify_gate）
+evals.score / 第二口径评分 evals.score_semantic / 核验门 evals.verify_gate）
 手抄的表格惯例收敛进本模块（报告出口）一处，渲染器退化为数据声明：
 
 - ``md_cell`` —— 单元格规整（竖线转义 / 换行折叠 / None→（null））

@@ -5,7 +5,7 @@ make_product / build_run_dir（逐样本产物 18 键形态 + run.json 清单组
 本模块一处，三个测试文件经场景包装取用（repo 惯例：tests 内平级模块互 import）：
 
 - 假件场景（FAKE_RUN_META）：第一口径评分母版（run-test，无模型）
-- 真件场景（OLLAMA_RUN_META）：语义评分/核验门母版（35B 模型配置，两分段转写；
+- 真件场景（OLLAMA_RUN_META）：第二口径评分/核验门母版（35B 模型配置，两分段转写；
   核验门夹具改 run_id 为 run-gatetest）
 
 产物键集与 evals.run_dir.PRODUCT_KEYS 对齐（make_product 内建相等性断言：
@@ -33,7 +33,7 @@ from evals.run_dir import (
 #: 假件场景运行元信息（第一口径评分母版）。
 FAKE_RUN_META = {"run_id": "run-test", "impl": "fake", "model": None, "base_url": None}
 
-#: 真件场景运行元信息（语义评分母版；核验门夹具改 run_id 为 run-gatetest）。
+#: 真件场景运行元信息（第二口径评分母版；核验门夹具改 run_id 为 run-gatetest）。
 OLLAMA_RUN_META = {
     "run_id": "run-v2test",
     "impl": "ollama",

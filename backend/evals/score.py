@@ -42,7 +42,7 @@
 
 金标语义内核（evals.gold，票 #36）：文本归一化、空金标口径、金标键映射、过敏史
 拆分与两口径共用的聚合骨架的唯一源——本模块判定与汇总消费该内核，不再自带实现；
-语义评分（evals.score_semantic）与检索样例构建（evals.fewshot）共用同一来源。
+第二口径评分（evals.score_semantic）与检索样例构建（evals.fewshot）共用同一来源。
 留守本模块：字符重合度内核（贪心 LCS 切块与阈值）、第一口径判定规则、渲染与 CLI
 （CLI 为薄壳：装配内核判定 → 渲染 → 写产物，无独立业务逻辑）。渲染为数据声明：
 表格/百分比/空表哨兵/分节惯例单处定义在报告出口 evals.output（票 #40，
@@ -431,7 +431,7 @@ def score_run(run_dir: Path | RunDir) -> dict:
     """读 run 目录（run.json 枚举 + 逐样本 JSON）→ 完整评分载荷（纯函数，幂等）。
 
     读侧经 evals.run_dir.RunDir（四读方同一缝）：传 Path 时打开目录，传已打开的
-    RunDir 时复用其清单与产物缓存（语义评分链路单次 I/O 的载体）。
+    RunDir 时复用其清单与产物缓存（第二口径评分链路单次 I/O 的载体）。
     """
     rundir = run_dir if isinstance(run_dir, RunDir) else RunDir.open(run_dir)
     manifest = rundir.manifest
