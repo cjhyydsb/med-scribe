@@ -9,6 +9,39 @@ import pytest
 from app.funasr_transcriber import FunASRTranscriber
 
 
+@pytest.mark.parametrize('failure', ['conversion', 'inference', None])
+def test_converted_audio_lifetime(tmp_path, monkeypatch, failure):
+    from unittest.mock import Mock
+
+    source = tmp_path / 'sample.mp3'
+    source.write_bytes(b'synthetic')
+    converted = []
+
+    def convert(args, **kwargs):
+        path = Path(args[-1])
+        converted.append(path)
+        path.write_bytes(b'synthetic wav')
+        if failure == 'conversion':
+            raise RuntimeError(failure)
+
+    def generate(input, **kwargs):
+        assert Path(input).read_bytes() == b'synthetic wav'
+        if failure == 'inference':
+            raise RuntimeError(failure)
+        return [{}]
+
+    monkeypatch.setattr('app.funasr_transcriber.subprocess.run', convert)
+    monkeypatch.setattr('tempfile.tempdir', str(tmp_path))
+    monkeypatch.setitem(sys.modules, 'funasr', Mock(AutoModel=Mock(return_value=Mock(generate=generate))))
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            FunASRTranscriber().transcribe(source)
+    else:
+        assert FunASRTranscriber().transcribe(source) == []
+    assert converted and not converted[0].exists()
+    assert source.read_bytes() == b'synthetic'
+
+
 def start(call, *args):
     outcome = Future()
 
@@ -32,7 +65,7 @@ def test_overlapping_loads(monkeypatch, warmup, fail):
 
     class Model:
         def __init__(self, **options):
-            builds.append(self)
+            builds.append(options)
             if len(builds) > 1:
                 joined.set()
             loading.set()
@@ -45,10 +78,7 @@ def test_overlapping_loads(monkeypatch, warmup, fail):
 
     funasr = ModuleType("funasr")
     funasr.AutoModel = Model
-    utils = ModuleType("funasr.utils.postprocess_utils")
-    utils.rich_transcription_postprocess = str.strip
     monkeypatch.setitem(sys.modules, "funasr", funasr)
-    monkeypatch.setitem(sys.modules, utils.__name__, utils)
 
     class ObservedLoad(Future):
         def result(self, timeout=None):
@@ -78,6 +108,7 @@ def test_overlapping_loads(monkeypatch, warmup, fail):
             assert [segment.text for segment in first_result] == ["first"]
         assert [segment.text for segment in second.result(timeout=5)] == ["second"]
     assert len(builds) == 1
+    assert builds[0]['model'] == 'paraformer-zh'
     if fail:
         fail = False
         assert [segment.text for segment in transcriber.transcribe(Path("retry.wav"))] == ["retry"]

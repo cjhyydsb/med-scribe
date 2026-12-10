@@ -242,7 +242,7 @@ def test_default_extractor_fake_by_explicit_value(monkeypatch):
     assert isinstance(_default_extractor(), FakeExtractor)
 
 
-def test_default_extractor_ollama_tier_reads_base_url_and_model(monkeypatch):
+def test_default_extractor_ollama_tier_reads_base_url_and_model(monkeypatch, local_metadata):
     from app.main import _default_extractor
     from app.ollama_extractor import OllamaExtractor
 

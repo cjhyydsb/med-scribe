@@ -925,6 +925,10 @@ def render_v2_markdown(payload: dict) -> str:
                                 field["v1_verdict"], field["verdict"], field["verdict_source"],
                                 evidence, field["gold_text"], field["model_text"], ""])
 
+    evidence_count = status.get('judge_evidence_field_count')
+    if evidence_count is None:
+        evidence_count = sum(f['judge'] is not None for s in payload['samples'] for f in s['fields'])
+    verdict_count = status.get('judge_verdict_field_count', status['judged_field_count'])
     lines = md_title(
         f"评分第二口径（v2）— {payload['run_id']}",
         [
@@ -934,8 +938,7 @@ def render_v2_markdown(payload: dict) -> str:
             f"样本：共 {totals['total']} 条，有效评分 {totals['scored']} 条，"
             f"跳过 {totals['skipped']} 条",
             f"准确率分母 {semantic['valid']}；模型非空字段数 {halluc['nonempty_entry_count']}；"
-            f"有判定证据的字段数 {status['judge_evidence_field_count']}；"
-            f"采用判定档位的字段数 {status['judge_verdict_field_count']}",
+            f"有判定证据的字段数 {evidence_count}；采用判定档位的字段数 {verdict_count}",
         ],
     )
     lines += md_section(

@@ -6,8 +6,20 @@ from fastapi.testclient import TestClient
 from app.config import AppConfig
 from app.fake_extractor import FakeExtractor
 from app.fake_transcriber import FakeTranscriber
-from app.main import create_app
+from app.app_factory import create_app
 from evals.polling import poll_consultation_status
+
+
+@pytest.fixture
+def local_metadata(monkeypatch):
+    import httpx
+    from unittest.mock import Mock
+
+    post = Mock(return_value=httpx.Response(200, request=httpx.Request('POST', 'http://localhost'), json={
+        'details': {'format': 'gguf'}, 'model_info': {'general.architecture': 'synthetic'},
+    }))
+    monkeypatch.setattr(httpx, 'post', post)
+    return post
 
 
 @pytest.fixture

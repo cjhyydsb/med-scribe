@@ -2,7 +2,7 @@
 
 问诊语音 → 病历：医生与病人问诊对话录音自动转写，并按科室模板生成结构化电子病历初稿，供医生审核修改后导出。
 
-**当前状态**：从上传录音到浏览器中编辑定稿、导出 PDF 的全流程已打通（转写为假实现；抽取已内置 Ollama 真实现，环境变量 `EXTRACTION_IMPL=ollama` 启用，默认仍为假件——见 [docs/integration.md](docs/integration.md)）。
+**当前状态**：从上传录音到浏览器中编辑定稿、导出 PDF 的全流程已打通（转写与抽取默认使用假件，可分别启用内置的 FunASR 与本机 Ollama——见 [docs/integration.md](docs/integration.md)）。
 
 ## 目录
 
@@ -92,7 +92,7 @@ npm run build
 
 ## 接入真实模型
 
-转写（FunASR）与抽取（Ollama）各为一个端口，替换假实现不改任何 API 与前端。抽取的 Ollama 真实现已内置（`backend/app/ollama_extractor.py`，设 `EXTRACTION_IMPL=ollama` + `OLLAMA_BASE_URL` / `OLLAMA_MODEL` 启用）；接口签名、注入点、输出契约红线与启用步骤清单见 **[docs/integration.md](docs/integration.md)**。真实模型的安装、拉取与质量验证由使用者自行完成。
+转写（FunASR）与抽取（Ollama）各为一个端口，替换假实现不改任何 API 与前端。内置转写适配器用 `TRANSCRIPTION_IMPL=funasr` 启用（SeACo-Paraformer + CAM++），默认使用假件。抽取的 Ollama 真实现已内置（`backend/app/ollama_extractor.py`，设 `EXTRACTION_IMPL=ollama` + `OLLAMA_BASE_URL` / `OLLAMA_MODEL` 启用）；接口签名、注入点、输出契约红线与启用步骤清单见 **[docs/integration.md](docs/integration.md)**。真实模型的安装、拉取与质量验证由使用者自行完成。
 
 ## 架构与决策
 

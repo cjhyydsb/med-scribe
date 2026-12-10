@@ -33,7 +33,24 @@ def test_factory_dispatches_fake_and_ollama_with_shared_defaults():
         build_extractor("gpt-9999")
 
 
-def test_run_and_main_consume_the_same_factory(monkeypatch):
+def test_benchmark_entry_does_not_load_product(monkeypatch, tmp_path):
+    import subprocess
+    import sys
+
+    monkeypatch.setenv('EXTRACTION_IMPL', 'ollama')
+    monkeypatch.setenv('OLLAMA_BASE_URL', 'http://compute.invalid')
+    monkeypatch.setenv('TRANSCRIPTION_IMPL', 'funasr')
+    from test_eval_run import write_script
+
+    write_script(tmp_path / 'scripts', 'sample')
+    subprocess.run([sys.executable, '-c', "import sys; sys.modules['funasr'] = None; import evals.run; "
+                    "assert 'app.main' not in sys.modules; evals.run.main(sys.argv[1:])",
+                    '--impl', 'fake', '--scripts-dir', str(tmp_path / 'scripts'), '--gold-dir', str(tmp_path / 'gold'),
+                    '--out', str(tmp_path), '--run-id', 'synthetic'], check=True)
+    assert (tmp_path / 'synthetic' / 'sample.json').is_file()
+
+
+def test_run_and_main_consume_the_same_factory(monkeypatch, local_metadata):
     """evals.run 与 app.main 不各自维护分派/默认值：evals.run 直接再出工厂函数，
     app.main 的 ollama 档缺省与工厂常量同源。"""
     import app.main

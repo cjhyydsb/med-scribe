@@ -365,6 +365,22 @@ def snapshot(directory):
     return {p.name: p.read_bytes() for p in directory.iterdir()}
 
 
+@pytest.mark.parametrize('sample_id', ['run', 'SCORES-v2', 'judge-v2-cache', 'verifier-gate-cache',
+                                       'verify-gate', 'G1', 'two words', '', 'nul', None])
+def test_derived_names_validated_before_verification(tmp_path, sample_id):
+    source = build_run_dir(tmp_path, gate_products()[:2])
+    out = tmp_path / 'derived'
+    gate_run(source, out_dir=out, verifier=make_verifier(g1_verifier_response()))
+    product = json.loads((source / 'g2.json').read_bytes())
+    dump(source / 'g2.json', {**product, 'sample_id': sample_id})
+    before = snapshot(source), snapshot(out)
+    verifier = make_verifier(contents=[])
+    with pytest.raises(ValueError, match='sample_id'):
+        gate_run(source, out_dir=out, verifier=verifier)
+    assert verifier.transport.calls == []
+    assert (snapshot(source), snapshot(out)) == before
+
+
 @pytest.mark.parametrize("changed", [None, "verdict", "gold"])
 def test_scored_gate_rerun(tmp_path, changed):
     product = gate_products()[0]

@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from app.config import AppConfig
 from app.fake_extractor import FakeExtractor
 from app.fake_transcriber import FakeTranscriber
-from app.main import create_app
+from app.app_factory import create_app
 from app.transcription import TranscriptSegment
 from conftest import wait_for_status
 

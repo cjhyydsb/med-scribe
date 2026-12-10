@@ -1,11 +1,10 @@
-"""FunASR 真实转写实现：SenseVoiceSmall + FSMN-VAD + CAM++ 说话人分离。
+"""FunASR 真实转写实现：SeACo-Paraformer + FSMN-VAD + CAM++ 说话人分离。
 
 按 docs/integration.md「替换为 FunASR 真实现的步骤清单」接入，经既有
 Transcriber 端口注入。模型走本机 ModelScope 缓存（~/.cache/modelscope），
 缺失时由 modelscope 自动下载。
 
 - 音频预处理：mp3/m4a 等非 wav 先经系统 ffmpeg 转 16k 单声道 wav；
-- 识别：SenseVoiceSmall（中文效果好、CPU 实时率高），rich 标记后处理清理；
 - 分段：VAD 切句 + 句级时间戳（sentence_info 的 start/end，毫秒）；
 - 说话人：CAM++ 声纹聚类给出句级 spk 局部编号，再按业务规则映射为
   医生/患者（问句占比高者为医生，平局时首句说话人为医生——医生开场问诊）；
@@ -18,7 +17,9 @@ import logging
 import re
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
@@ -26,7 +27,7 @@ from app.transcription import TranscriptSegment
 
 logger = logging.getLogger(__name__)
 
-_MODEL_ID = "iic/SenseVoiceSmall"
+_MODEL_ID = "paraformer-zh"
 _VAD_MODEL = "fsmn-vad"
 _SPK_MODEL = "cam++"
 _PUNC_MODEL = "ct-punc"
@@ -34,23 +35,20 @@ _PUNC_MODEL = "ct-punc"
 _QUESTION_RE = re.compile(r"[?？]$")
 _QUESTION_HINT_RE = re.compile(r"(吗[?？]?|呢[?？]?|有没有|是不是|要不要|多久|几[天次个]|什么情况)")
 
-#: SenseVoice 情感标记经后处理会落成 emoji（如 <|HAPPY|> → 😊），转写文本中剔除。
-_EMOJI_RE = re.compile(
-    "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF\u2B50\u2705\u274C]+"
-)
-
-
-def _ensure_wav_16k_mono(audio_path: Path) -> Path:
+@contextmanager
+def _ensure_wav_16k_mono(audio_path: Path) -> Iterator[Path]:
     """非 wav 输入先转 16k 单声道 wav（docs/integration.md 稳妥做法）。"""
     if audio_path.suffix.lower() == ".wav":
-        return audio_path
-    target = Path(tempfile.mkstemp(suffix=".wav")[1])
-    subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(audio_path),
-         "-ac", "1", "-ar", "16000", str(target)],
-        check=True, capture_output=True,
-    )
-    return target
+        yield audio_path
+        return
+    with tempfile.TemporaryDirectory() as directory:
+        target = Path(directory) / 'converted.wav'
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(audio_path),
+             "-ac", "1", "-ar", "16000", str(target)],
+            check=True, capture_output=True,
+        )
+        yield target
 
 
 def _map_speakers(sentence_info: list[dict]) -> list[str]:
@@ -96,7 +94,7 @@ def _is_question(text: str) -> bool:
 
 
 class FunASRTranscriber:
-    """真实 Transcriber：FunASR（SenseVoice）转写，模型懒加载、进程内复用。"""
+    """真实 Transcriber：FunASR（SeACo-Paraformer）转写，模型懒加载、进程内复用。"""
 
     def __init__(self, device: str = "cpu") -> None:
         self._device = device
@@ -119,7 +117,6 @@ class FunASRTranscriber:
 
         try:
             from funasr import AutoModel
-            from funasr.utils.postprocess_utils import rich_transcription_postprocess
 
             logger.info("加载 FunASR 模型：%s（首次加载较慢）", _MODEL_ID)
             # punc_model 不可省：spk 说话人分离依赖标点切句，缺失时 funasr 会
@@ -138,14 +135,12 @@ class FunASRTranscriber:
                 load.set_exception(error)
                 self._load = None
             raise
-        loaded = model, rich_transcription_postprocess
-        load.set_result(loaded)
-        return loaded
+        load.set_result(model)
+        return model
 
     def transcribe(self, audio_path: Path) -> list[TranscriptSegment]:
-        model, postprocess = self._load_model()
-        wav_path = _ensure_wav_16k_mono(Path(audio_path))
-        try:
+        model = self._load_model()
+        with _ensure_wav_16k_mono(Path(audio_path)) as wav_path:
             res = model.generate(
                 input=str(wav_path),
                 sentence_timestamp=True,
@@ -153,14 +148,11 @@ class FunASRTranscriber:
                 batch_size_s=60,
                 merge_vad=False,
             )
-        finally:
-            if wav_path != audio_path:
-                wav_path.unlink(missing_ok=True)
         sentence_info = (res[0] or {}).get("sentence_info") or []
         speakers = _map_speakers(sentence_info)
         segments: list[TranscriptSegment] = []
         for sent, speaker in zip(sentence_info, speakers):
-            text = _EMOJI_RE.sub("", postprocess(sent.get("text") or "")).strip()
+            text = (sent.get("text") or "").strip()
             if not text:
                 continue
             segments.append(TranscriptSegment(

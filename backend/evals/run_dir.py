@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from contextlib import contextmanager
 from collections.abc import Iterator
@@ -298,6 +299,16 @@ class RunDir:
 
     @contextmanager
     def stage_derived(self, target: Path, *, cache_filename: str) -> Iterator["RunDir"]:
+        seen = {MANIFEST_FILENAME, cache_filename.casefold(), 'verify-gate.json', 'scores.json',
+                'scores-v2.json', 'judge-v2-cache.json'}
+        for product in self.iter_products():
+            sample_id = product.get('sample_id')
+            if not isinstance(sample_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,249}', sample_id):
+                raise ValueError('sample_id 必须是可安全用作文件名的标识符')
+            filename = f'{sample_id.casefold()}.json'
+            if filename in seen or re.fullmatch(r'con|prn|aux|nul|(?:com|lpt)[1-9]', sample_id.casefold()):
+                raise ValueError('sample_id 文件名重复或保留')
+            seen.add(filename)
         target.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=target.parent, prefix=".derived-") as temp:
             stage = Path(temp) / "run"

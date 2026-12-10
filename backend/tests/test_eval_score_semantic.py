@@ -489,6 +489,10 @@ def test_written_reports_distinguish_evidence_from_adopted_verdicts(tmp_path):
     assert status["judge_verdict_field_count"] == status["judged_field_count"] == 1
     md = (run_dir / "scores-v2.md").read_text()
     assert "准确率分母 7；模型非空字段数 3；有判定证据的字段数 2；采用判定档位的字段数 1" in md
+    from evals.score_semantic import render_v2_markdown
+
+    del status['judge_evidence_field_count'], status['judge_verdict_field_count']
+    assert render_v2_markdown(payload) == md
 
 
 def test_md_report_three_calibers_with_required_notes(tmp_path):
