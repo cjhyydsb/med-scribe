@@ -18,7 +18,9 @@ import logging
 import re
 import subprocess
 import tempfile
+from concurrent.futures import Future
 from pathlib import Path
+from threading import Lock
 
 from app.transcription import TranscriptSegment
 
@@ -98,21 +100,31 @@ class FunASRTranscriber:
 
     def __init__(self, device: str = "cpu") -> None:
         self._device = device
-        self._model = None
+        self._load_lock = Lock()
+        self._load: Future | None = None
 
     def warmup(self) -> None:
         """预加载模型（启动期后台线程调用，避免首次上传干等模型加载）。"""
         self._load_model()
 
     def _load_model(self):
-        if self._model is None:
+        with self._load_lock:
+            load = self._load
+            loader = load is None
+            if loader:
+                self._load = load = Future()
+
+        if not loader:
+            return load.result()
+
+        try:
             from funasr import AutoModel
             from funasr.utils.postprocess_utils import rich_transcription_postprocess
 
             logger.info("加载 FunASR 模型：%s（首次加载较慢）", _MODEL_ID)
             # punc_model 不可省：spk 说话人分离依赖标点切句，缺失时 funasr 会
             # 退化到 vad_segment 模式（多句粘连、说话人归属失真，实测告警）
-            self._model = AutoModel(
+            model = AutoModel(
                 model=_MODEL_ID,
                 vad_model=_VAD_MODEL,
                 vad_kwargs={"max_single_segment_time": 30000},
@@ -121,11 +133,17 @@ class FunASRTranscriber:
                 disable_update=True,
                 device=self._device,
             )
-            self._postprocess = rich_transcription_postprocess
-        return self._model
+        except BaseException as error:
+            with self._load_lock:
+                load.set_exception(error)
+                self._load = None
+            raise
+        loaded = model, rich_transcription_postprocess
+        load.set_result(loaded)
+        return loaded
 
     def transcribe(self, audio_path: Path) -> list[TranscriptSegment]:
-        model = self._load_model()
+        model, postprocess = self._load_model()
         wav_path = _ensure_wav_16k_mono(Path(audio_path))
         try:
             res = model.generate(
@@ -142,7 +160,7 @@ class FunASRTranscriber:
         speakers = _map_speakers(sentence_info)
         segments: list[TranscriptSegment] = []
         for sent, speaker in zip(sentence_info, speakers):
-            text = _EMOJI_RE.sub("", self._postprocess(sent.get("text") or "")).strip()
+            text = _EMOJI_RE.sub("", postprocess(sent.get("text") or "")).strip()
             if not text:
                 continue
             segments.append(TranscriptSegment(
