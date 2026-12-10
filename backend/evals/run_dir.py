@@ -33,10 +33,13 @@
 from __future__ import annotations
 
 import json
+import shutil
+from contextlib import contextmanager
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from app.contracts import draft_field_labels, draft_validation_errors
 from app.extraction import DRAFT_FIELD_KEYS, missing_anchor_ids
@@ -293,13 +296,40 @@ class RunDir:
             manifest["fewshot"] = fewshot  # 臂配置溯源：样例库/k/条数（describe()）
         return cls(run_dir, manifest)
 
-    def write_product(self, product: dict) -> None:
+    @contextmanager
+    def stage_derived(self, target: Path, *, cache_filename: str) -> Iterator["RunDir"]:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=target.parent, prefix=".derived-") as temp:
+            stage = Path(temp) / "run"
+            stage.mkdir()
+            cache = target / cache_filename
+            staged_cache = stage / cache_filename
+            if cache.is_file():
+                shutil.copyfile(cache, staged_cache)
+            derived = RunDir(stage, {**self.manifest, "run_id": target.name, "samples": []})
+            yield derived
+            derived.write_manifest()
+            if not target.exists():
+                stage.rename(target)
+                return
+            for file in stage.iterdir():
+                if file == staged_cache:
+                    continue
+                prior = target / file.name
+                if not prior.is_file() or file.read_bytes() != prior.read_bytes():
+                    raise FileExistsError(f"门控结果不同（{file.name}），请使用新目录：{target}")
+            if not cache.is_file() or staged_cache.read_bytes() != cache.read_bytes():
+                staged_cache.replace(cache)
+
+    def write_product(self, product: dict, *, register_pdf: bool = True) -> None:
         """写逐样本产物并登记清单条目：<sample_id>.json 落盘 + samples 追加。
 
         产物与条目的构造知识分别在 new_product / manifest_entry（编排器只
         调本方法落盘）；产物缓存失效，读侧此后按清单现状重读。
         """
         entry = manifest_entry(product)
+        if not register_pdf:
+            entry["pdf_file"] = None
         dump_json(self.path / entry["result_file"], product)
         self.manifest.setdefault("samples", []).append(entry)
         self._products = None
