@@ -19,7 +19,7 @@ import pytest
 
 import evals.verify_gate as verify_gate
 from evals.score import score_run as v1_score_run
-from evals.score_semantic import score_run_semantic
+from evals.score_semantic import JUDGE_CACHE_FILENAME, SemanticJudge, score_run_semantic, write_scores_v2
 from evals.verify_gate import (
     DEFAULT_VERIFIER_MODEL,
     VERIFIER_PROMPT_VERSION,
@@ -359,6 +359,74 @@ def test_out_dir_guards_refuse_source_and_foreign_dirs(tmp_path):
     with pytest.raises(FileExistsError):
         gate_run(source, out_dir=foreign, verifier=make_verifier(g1_verifier_response()))
     assert (foreign / "keep.txt").exists()
+
+
+def snapshot(directory):
+    return {p.name: p.read_bytes() for p in directory.iterdir()}
+
+
+@pytest.mark.parametrize("changed", [None, "verdict", "gold"])
+def test_scored_gate_rerun(tmp_path, changed):
+    product = gate_products()[0]
+    walk = {"pdf_file": "walk.pdf"}
+    product["first_sample_walk"] = walk
+    source = build_run_dir(tmp_path, [product])
+    (source / "walk.pdf").write_bytes(b"synthetic PDF")
+    original = snapshot(source)
+    out = tmp_path / "derived"
+    gate_run(source, out_dir=out, verifier=make_verifier(g1_verifier_response()))
+    assert json.loads((out / "g1.json").read_bytes())["first_sample_walk"] == walk
+    assert json.loads((out / "run.json").read_bytes())["samples"][0]["pdf_file"] is None
+    assert not (out / "walk.pdf").exists()
+    judgment = {"field_key": "chief_complaint", "verdict": "命中", "rationale": "一致",
+                "gold_entities": ["呕吐"], "model_entities": ["呕吐"],
+                "matched_pairs": [{"gold": "呕吐", "model": "呕吐"}],
+                "transcript_grounded": True, "fabrication_severity": "none"}
+    judge = SemanticJudge(transport=RecordingTransport(content=verifier_content([judgment])))
+    write_scores_v2(out, score_run_semantic(out, judge=judge))
+    scored = snapshot(out)
+    assert {"scores-v2.json", "scores-v2.md", JUDGE_CACHE_FILENAME} <= scored.keys()
+    if changed == "gold":
+        product = json.loads((source / "g1.json").read_bytes())
+        product["gold"]["report"]["主诉"] = "合成参考答案"
+        dump(source / "g1.json", product)
+        original = snapshot(source)
+        verifier = make_verifier(contents=[])
+        with pytest.raises(FileExistsError, match="新目录"):
+            gate_run(source, out_dir=out, verifier=verifier)
+        assert verifier.transport.calls == []
+    elif changed == "verdict":
+        response = json.loads(g1_verifier_response())
+        response["fields"][0]["anchor_supported"] = False
+        with pytest.raises(FileExistsError, match="新目录"):
+            gate_run(source, out_dir=out, verifier=make_verifier(json.dumps(response)), refresh=True)
+    else:
+        verifier = make_verifier(contents=[])
+        gate_run(source, out_dir=out, verifier=verifier)
+        assert verifier.transport.calls == []
+    assert snapshot(out) == scored
+    assert snapshot(source) == original
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_render_failure_does_not_publish(tmp_path, monkeypatch, existing):
+    source = build_run_dir(tmp_path, gate_products()[:1])
+    out = tmp_path / "derived"
+    if existing:
+        gate_run(source, out_dir=out, verifier=make_verifier(g1_verifier_response()))
+        (out / "keep").write_bytes(b"existing")
+        before = snapshot(out)
+
+    def fail(payload):
+        raise OSError("synthetic render failure")
+
+    monkeypatch.setattr(verify_gate, "render_gate_markdown", fail)
+    with pytest.raises(OSError, match="render failure"):
+        gate_run(source, out_dir=out, verifier=make_verifier(g1_verifier_response()))
+    if existing:
+        assert snapshot(out) == before
+    else:
+        assert not out.exists()
 
 
 def test_rerun_reuses_cache_zero_calls_byte_identical(tmp_path):
