@@ -455,6 +455,46 @@ def test_rules_constants_recorded_for_traceability(tmp_path):
     assert payload["judge_status"]["prompt_version"] == JUDGE_PROMPT_VERSION
 
 
+def test_written_reports_distinguish_evidence_from_adopted_verdicts(tmp_path):
+    sample = make_product(
+        "counts", draft={**NULL_DRAFT, "chief_complaint": value("甲"),
+                         "auxiliary_examination": value("乙"), "allergy_history": value("丙")},
+        gold_report={"主诉": "丁", "辅助检查": "暂无", "既往史": None},
+    )
+    run_dir = build_run_dir(tmp_path, [sample])
+    judge = make_judge(judge_content([
+        judge_item("chief_complaint", gold_entities=["丁"], model_entities=["甲"],
+                   pairs=[("丁", "甲")]),
+        judge_item("auxiliary_examination", "错"),
+    ]))
+    write_scores_v2(run_dir, score_run_semantic(run_dir, judge=judge))
+    call, = judge.transport.calls
+    prompt = call["messages"][1]["content"]
+    assert [line for line in prompt.splitlines() if line.startswith("   初稿：")] == [
+        "   初稿：甲", "   初稿：乙",
+    ]
+    payload = json.loads((run_dir / "scores-v2.json").read_text())
+    allergy = field_of(payload, "counts", "allergy_history")
+    assert (allergy["verdict"], allergy["judge"]) == ("不评", None)
+    exam = field_of(payload, "counts", "auxiliary_examination")
+    assert exam["judge"] and exam["verdict_source"] == "v1" and exam["verdict"] == "错"
+    chief = field_of(payload, "counts", "chief_complaint")
+    assert (chief["v1_verdict"], chief["verdict_source"], chief["verdict"]) == ("错", "judge", "命中")
+    status = payload["judge_status"]
+    summary = payload["summary"]
+    assert summary["semantic"]["valid"] == 7
+    assert summary["semantic"]["hit_partial_rate"] == round(6 / 7, 4)
+    assert summary["hallucination"]["nonempty_entry_count"] == 3
+    assert status["judge_evidence_field_count"] == 2
+    assert status["judge_verdict_field_count"] == status["judged_field_count"] == 1
+    md = (run_dir / "scores-v2.md").read_text()
+    assert "准确率分母 7；模型非空字段数 3；有判定证据的字段数 2；采用判定档位的字段数 1" in md
+    from evals.score_semantic import render_v2_markdown
+
+    del status['judge_evidence_field_count'], status['judge_verdict_field_count']
+    assert render_v2_markdown(payload) == md
+
+
 def test_md_report_three_calibers_with_required_notes(tmp_path):
     run_dir = build_run_dir(tmp_path, v2_products())
     payload = score_run_semantic(run_dir, judge=make_judge(contents=[j1_judge_response()]))

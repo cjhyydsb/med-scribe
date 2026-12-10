@@ -18,7 +18,7 @@ from fastapi import FastAPI
 from app.config import AppConfig
 from app.extraction import Extractor
 from app.fake_extractor import FakeExtractor
-from app.main import create_app
+from app.app_factory import create_app
 from evals.scripted_transcriber import ScriptedTranscriber
 
 

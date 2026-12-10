@@ -1,6 +1,6 @@
 # 端口接入说明：Transcriber / Extractor
 
-本文面向要把**假实现**替换为**真实模型**（FunASR 转写 / Ollama 抽取）的使用者：两个端口的接口签名、注入点、输出契约与红线、替换/启用步骤清单。**抽取端口已内置 Ollama 真实现**（`backend/app/ollama_extractor.py`，环境变量开关启用，见下文）；转写的 FunASR 真实现与两者的模型安装、拉取、服务部署由使用者自行完成，不在本仓库交付范围内（本仓库保证假件模式下全流程可用、端口契约稳定）。
+本文面向要把**假实现**替换为**真实模型**（FunASR 转写 / Ollama 抽取）的使用者：两个端口的接口签名、注入点、输出契约与红线、替换/启用步骤清单。**已内置 FunASR 转写和 Ollama 抽取适配器**，通过环境变量启用；模型安装、预置与服务部署由使用者完成，不在本仓库交付范围内（本仓库保证假件模式下全流程可用、端口契约稳定）。
 
 配套速查笔记（已收录进仓库，覆盖"怎么用"的 API 细节）：
 
@@ -14,12 +14,12 @@
 转写与抽取各定义为一个 `Protocol`（结构化接口），经 `create_app` 注入，业务代码只依赖端口、不依赖具体实现：
 
 ```python
-# backend/app/main.py
+# backend/app/app_factory.py
 def create_app(config: AppConfig, transcriber: Transcriber, extractor: Extractor) -> FastAPI
 ```
 
 - `AppConfig(db_path, audio_dir)`：SQLite 数据库路径与音频存储目录（`backend/app/config.py`）。
-- `uvicorn app.main:app` 的默认入口 `_default_app()`：转写注入**假实现**（`FakeTranscriber`）；抽取实现经环境变量 `EXTRACTION_IMPL` 选择——默认 `fake`（`FakeExtractor`，行为与现状一致），设为 `ollama` 则注入 `OllamaExtractor`（见下文），数据落在 `backend/data/`。
+- `uvicorn app.main:app` 的默认入口 `_default_app()`：转写由 `TRANSCRIPTION_IMPL` 选择（默认 `fake`）；抽取实现经环境变量 `EXTRACTION_IMPL` 选择——默认 `fake`（`FakeExtractor`，行为与现状一致），设为 `ollama` 则注入 `OllamaExtractor`（见下文），数据落在 `backend/data/`。
 - 替换真实实现 = 写一个类、经 `create_app` 注入（或环境变量选择），**HTTP API、数据库与前端全部不变**。
 
 调用链与状态机（`backend/app/service.py`）：上传 → `pending` → 后台线程转写 `transcribing` → `transcribed` → 后台线程抽取 `extracting` → `draft_ready`；任一环节抛异常，问诊落 `failed` 并记录错误消息。转写/抽取在线程池（`max_workers=2`）中执行，可以阻塞运行——真实模型按**最多 2 个问诊并发**评估内存/显存。
@@ -58,14 +58,9 @@ class TranscriptSegment:
    .venv\Scripts\pip install funasr modelscope
    ```
    GPU 机器改装 CUDA 版 torch（见笔记§3）。若遇 `ctc-segmentation` 编译失败，需装 Microsoft C++ Build Tools（见笔记§3）。
-2. 新建 `backend/app/funasr_transcriber.py`，实现 `transcribe(audio_path)`：
-   - `AutoModel(model="paraformer-zh", vad_model="fsmn-vad", punc_model="ct-punc", spk_model="cam++", disable_update=True, device=...)`——别名与完整 ID 对应关系见笔记§0；
-   - `model.generate(input=str(audio_path), sentence_timestamp=True, hotword="<科室词表，空格分隔>")`；
-   - 从 `res[0]["sentence_info"]` 取每句的 `start`/`end`/`text`/`spk`（键名因模型而异，先打印实测；**spk 是聚类局部编号，必须自己按业务规则映射为 医生/患者**，如提问句式、说话时长占比）；
-   - 映射成 `TranscriptSegment(speaker=..., start_ms=..., end_ms=..., text=...)` 返回；
-   - 非 wav 输入是否内置解码未证实，稳妥做法是入口处先转 16k 单声道 wav（见笔记§3）。
-3. 修改 `backend/app/main.py` 的 `_default_app()`，把 `FakeTranscriber()` 换成 `FunASRTranscriber()`（建议按环境变量开关切换，保留假件模式用于测试）。
-4. 上传真实问诊录音验证转写质量（CER、说话人归属），**这一步由使用者完成**。
+2. 在运行服务的账号下预置 ModelScope 缓存：`paraformer-zh`（热词版 SeACo-Paraformer）、`fsmn-vad`、`ct-punc` 和 `cam++`，完整模型 ID 见笔记§0。安装 `ffmpeg` 并加入 PATH，供 MP3/M4A 转 WAV。不要等到接诊时才下载模型。
+3. 从 `backend` 目录执行 `set TRANSCRIPTION_IMPL=funasr`（Windows cmd），再启动 `uvicorn app.main:app`。适配器默认使用 CPU，启动时后台预热；预热与首份转写共用一次加载。改回 `fake` 并重启即可恢复假件。
+4. 断网后用合成录音检查分段、句级时间戳和说话人归属。
 
 ## Extractor 端口（转写分段 → 病历初稿）
 
@@ -108,8 +103,8 @@ class Extractor(Protocol):
    .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
    ```
    - `EXTRACTION_IMPL`：`fake`（默认，行为与现状完全一致）| `ollama`；其他值启动即报错。
-   - `OLLAMA_BASE_URL`：Ollama 服务地址，默认 `http://127.0.0.1:11434`。
-   - `OLLAMA_MODEL`：模型名，默认 `qwen3.6:35b-a3b`（ADR-0006 开发档）。
+   - `OLLAMA_BASE_URL`：产品只接受 HTTP(S) 回环地址，默认 `http://127.0.0.1:11434`；`localhost` 固定连接 `127.0.0.1`。客户端不使用环境代理、不跟随重定向。非本机目标启动即报错；公开基准跑批的地址配置不受影响（ADR-0009）。
+   - `OLLAMA_MODEL`：本机模型名，默认 `qwen3.6:35b-a3b`（ADR-0006 开发档）。启动时向同一回环地址的 `/api/show` 仅发送模型名；须有 GGUF 格式和架构元数据，不得含远程模型标记。无法验证（含请求失败、格式未知或云端别名）即拒绝启动。该检查信任守护进程的回答，不是远程证明。管理员须控制本机服务与模型库，在 **Ollama 服务进程**设置 `OLLAMA_NO_CLOUD=1` 并重启；禁止转发服务、未授权修改及运行期间更换模型标签。变更模型或服务后重启产品重新校验。
 3. 用真实问诊转写验证抽取质量（8 字段召回、锚点正确性、未提及字段不编造），**这一步由使用者完成**。
 
 实现要点（与契约/笔记对应）：

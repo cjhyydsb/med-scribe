@@ -35,7 +35,7 @@ judge_model / judge_status 的语义 = 核验器模型 / 核验器状态——�
 
 幂等：核验响应缓存于输出目录 verifier-gate-cache.json（键 = prompt 版本 + 模型 +
 样本条目 + 转写哈希），重复运行零模型调用、产物逐字节一致；对既有门控输出（同源
-run 的 verify-gate.json 标记）可重做，异己目录拒绝覆盖。缓存序列化与判定层统一为
+run 的 verify-gate.json 标记），结果一致时保留评分与判定缓存，不一致时须换新目录。缓存序列化与判定层统一为
 多版本分区格式（票 #39：旧单版本格式读入即迁移，见 evals._judge_client 引擎）；传输/
 解析/重试/缓存主循环骨架同在引擎一份，本模块的 FieldVerifier 是引擎之上的薄 adapter
 （只声明核验层差异面）。
@@ -61,7 +61,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import sys
 from pathlib import Path
 
@@ -385,7 +384,7 @@ def gate_run(
     """读源 run 目录 → 核验 → 门控产物写新 run 目录，返回门控载荷（确定性落盘）。
 
     源目录逐字节不动；输出目录默认 <源目录名>-gated，已存在时须为本源 run 的既有
-    门控产物（verify-gate.json 标记匹配）才允许重做，异己目录/指向源目录均拒绝。
+    门控产物（verify-gate.json 标记匹配）且结果一致才复用，异己目录或源目录内路径均拒绝。
     核验失败（重试一次后）抛 VerifierUnavailableError，不写任何产物。
     读侧经 evals.run_dir.RunDir（四读方同一缝）：清单缺失与产物缺失统一报错口径，
     对跑批编排器（evals.run）的回读 import 就此消失。
@@ -395,11 +394,19 @@ def gate_run(
     manifest = rundir.manifest
     out_dir = Path(out_dir) if out_dir is not None \
         else source_dir.parent / f"{source_dir.name}-gated"
-    if out_dir.resolve() == source_dir:
+    if out_dir.resolve().is_relative_to(source_dir):
         raise ValueError(f"门控输出目录不得指向源 run 目录（原地改源产物是红线）：{out_dir}")
     _check_out_dir_reusable(out_dir, manifest, source_dir)
 
-    cache_path = out_dir / VERIFIER_CACHE_FILENAME
+    with rundir.stage_derived(out_dir, cache_filename=VERIFIER_CACHE_FILENAME) as derived:
+        return _verify_derived(rundir, derived, verifier, refresh)
+
+
+def _verify_derived(rundir: RunDir, derived: RunDir, verifier: FieldVerifier, refresh: bool) -> dict:
+    source_dir = rundir.path
+    manifest = rundir.manifest
+    run_id = derived.manifest["run_id"]
+    cache_path = derived.path / VERIFIER_CACHE_FILENAME
     cache = VersionedResponseCache(cache_path, VERIFIER_PROMPT_VERSION, refresh=refresh)
     products = rundir.products
 
@@ -422,20 +429,14 @@ def gate_run(
     )
     judged = outcome.judged
 
-    # 写阶段：全新门控目录（重做时先整体移除既有门控产物——已验证是本源的门控输出）
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True)
-
     gate_meta = {
-        "run_id": out_dir.name,
+        "run_id": run_id,
         "source_run_id": manifest["run_id"],
         # judge_model 为历史键名（语义=核验器模型）：键名稳定以维持既有门控产物
         # 可比性，见模块 docstring「术语约定」；落逐样本 JSON 的 verify_gate 块与
         # run.json/verify-gate.json 同名同义。
         "judge_model": verifier.model,
     }
-    entries = []
     sample_rows = []
     counts = {
         "sample_count": len(products),
@@ -450,15 +451,7 @@ def gate_run(
     for product in products:
         sample_id = product["sample_id"]
         gated, field_rows = _apply_gate(product, judged.get(sample_id, {}), gate_meta)
-        dump_json(out_dir / f"{sample_id}.json", gated)
-        contract = gated.get("contract")
-        entries.append({
-            "sample_id": sample_id,
-            "status": gated["status"],
-            "contract_valid": bool(contract["valid"]) if contract else None,
-            "result_file": f"{sample_id}.json",
-            "pdf_file": None,  # 门控目录不含 PDF（首样本导出记录保留在产物内原样）
-        })
+        derived.write_product(gated, register_pdf=False)
         fc_rows = len(product.get("fabrication_check") or [])
         nulled = sum(1 for row in field_rows if row["action"] == ACTION_NULLED)
         kept = sum(1 for row in field_rows if row["action"] == ACTION_KEPT)
@@ -490,22 +483,18 @@ def gate_run(
                 else:
                     dims["wrong_field_only"] += 1
 
-    manifest_out = dict(manifest)
-    manifest_out["run_id"] = out_dir.name
-    manifest_out["samples"] = entries
-    manifest_out["verify_gate"] = {  # judge_model 语义=核验器模型（键名稳定，见模块 docstring）
+    derived.manifest["verify_gate"] = {
         "source_run_id": manifest["run_id"],
         "source_dir": str(source_dir),
         "judge_model": verifier.model,
         "prompt_version": VERIFIER_PROMPT_VERSION,
         "counts": dict(counts),
     }
-    dump_json(out_dir / "run.json", manifest_out)
 
     judged_field_count = sum(len(rows) for rows in judged.values())
     payload = {
         "source_run_id": manifest["run_id"],
-        "gated_run_id": out_dir.name,
+        "gated_run_id": run_id,
         "source_dir": str(source_dir),
         "rules": _rules_doc(),
         "judge_status": {
@@ -520,8 +509,8 @@ def gate_run(
         "counts": counts,
         "samples": sample_rows,
     }
-    dump_json(out_dir / GATE_JSON_FILENAME, payload)
-    (out_dir / GATE_MD_FILENAME).write_text(render_gate_markdown(payload), encoding="utf-8")
+    dump_json(derived.path / GATE_JSON_FILENAME, payload)
+    (derived.path / GATE_MD_FILENAME).write_text(render_gate_markdown(payload), encoding="utf-8")
     # 核验缓存最后落盘（产物全部写完后；force：门控产物目录恒带缓存文件，即使
     # 零条目——沿用核验层原语义），统一多版本分区格式（旧单版本格式已在读入时
     # 迁移，见引擎 VersionedResponseCache）。
@@ -672,8 +661,8 @@ def main(argv: list[str] | None = None) -> None:
     try:
         payload = gate_run(args.run_dir, out_dir=args.out, verifier=verifier,
                            refresh=args.refresh)
-    except FileNotFoundError as exc:
-        parser.error(str(exc))  # 打印用法与中文提示，退出码 2
+    except (FileNotFoundError, FileExistsError) as exc:
+        parser.error(str(exc))
     except VerifierUnavailableError as exc:
         print(f"核验门失败：{exc}", file=sys.stderr)
         raise SystemExit(1) from exc

@@ -567,7 +567,8 @@ def score_run_semantic(
         )
         for v1_sample, _product, items, authoritative in plans
     ]
-    judged_field_count = sum(
+    judge_evidence_count = sum(f["judge"] is not None for s in samples_v2 for f in s["fields"])
+    judge_verdict_count = sum(
         1 for s in samples_v2 for f in s["fields"] if f["verdict_source"] == "judge"
     )
     return {
@@ -581,7 +582,9 @@ def score_run_semantic(
             "base_url": judge.base_url if judge is not None else None,
             "prompt_version": JUDGE_PROMPT_VERSION,
             "judged_sample_count": len(judged),
-            "judged_field_count": judged_field_count,
+            "judged_field_count": judge_verdict_count,
+            "judge_evidence_field_count": judge_evidence_count,
+            "judge_verdict_field_count": judge_verdict_count,
             "degraded_sample_count": len(degraded),
             "degraded_samples": degraded,
             "merged_sample_count": sum(1 for flag in merged_flags.values() if flag),
@@ -814,7 +817,7 @@ def _rules_doc() -> dict:
                 SEVERITY_NONE: "无编造内容",
             },
             "scope": (
-                "判定层单次调用覆盖一样本全部模型非空字段；档位权威范围=六个 gold 映射字段"
+                "模型非空字段按样本送判，但既往史为空或未提及过敏时，过敏史不送判；档位权威范围=六个 gold 映射字段"
                 "的双非空条目（实体/匹配对也只从这些条目汇总）；查体/过敏史/gold 空条目"
                 "只获转写依据与编造严重度评定，档位沿用 v1"
             ),
@@ -869,7 +872,7 @@ def render_v2_markdown(payload: dict) -> str:
         )
     judge_desc = (
         f"可用（模型 {status['model']}，prompt {status['prompt_version']}，"
-        f"判定 {status['judged_sample_count']} 条样本 / {status['judged_field_count']} 个字段"
+        f"判定 {status['judged_sample_count']} 条样本"
         + (f"；{'；'.join(robustness_notes)}" if robustness_notes else "")
         + ")"
         if status["available"]
@@ -922,6 +925,10 @@ def render_v2_markdown(payload: dict) -> str:
                                 field["v1_verdict"], field["verdict"], field["verdict_source"],
                                 evidence, field["gold_text"], field["model_text"], ""])
 
+    evidence_count = status.get('judge_evidence_field_count')
+    if evidence_count is None:
+        evidence_count = sum(f['judge'] is not None for s in payload['samples'] for f in s['fields'])
+    verdict_count = status.get('judge_verdict_field_count', status['judged_field_count'])
     lines = md_title(
         f"评分第二口径（v2）— {payload['run_id']}",
         [
@@ -929,7 +936,9 @@ def render_v2_markdown(payload: dict) -> str:
             f"抽取实现 {impl_desc}）",
             f"判定层：{judge_desc}；think=false、temperature=0、JSON Schema 约束输出",
             f"样本：共 {totals['total']} 条，有效评分 {totals['scored']} 条，"
-            f"跳过 {totals['skipped']} 条；语义口径分母沿用 v1 有效评分（{semantic['valid']} 项）",
+            f"跳过 {totals['skipped']} 条",
+            f"准确率分母 {semantic['valid']}；模型非空字段数 {halluc['nonempty_entry_count']}；"
+            f"有判定证据的字段数 {evidence_count}；采用判定档位的字段数 {verdict_count}",
         ],
     )
     lines += md_section(
@@ -1036,7 +1045,7 @@ def main(argv: list[str] | None = None) -> None:
     hit_partial = semantic["counts"][VERDICT_HIT] + semantic["counts"][VERDICT_PARTIAL]
     print(
         f"v2 评分完成：判定层 {state}（模型 {status['model'] or '—'}，"
-        f"prompt {JUDGE_PROMPT_VERSION}，判定 {status['judged_field_count']} 个字段）"
+        f"prompt {JUDGE_PROMPT_VERSION}，采用判定档位 {status['judge_verdict_field_count']} 个字段）"
     )
     if status.get("degraded_sample_count"):
         print(
