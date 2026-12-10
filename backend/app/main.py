@@ -12,7 +12,7 @@ from app.audio import AudioNamer, consultation_id_namer
 from app.config import AppConfig
 from app.db import Database
 from app.extraction import Extractor
-from app.extractor_factory import build_extractor
+from app.product_extraction import build_product_extractor
 from app.fake_transcriber import FakeTranscriber
 from app.routes import api_router
 from app.service import ConsultationService
@@ -52,21 +52,11 @@ def _default_extractor() -> Extractor:
     - EXTRACTION_IMPL：fake（默认，行为与现状一致）| ollama（真实 LLM 抽取）
     - OLLAMA_BASE_URL：ollama 档服务地址（缺省 app.extractor_factory.DEFAULT_BASE_URL）
     - OLLAMA_MODEL：ollama 档模型名（缺省 app.extractor_factory.DEFAULT_MODEL，ADR-0006 开发档）
-
-    fake/ollama 分派与默认值统一走 app.extractor_factory（唯一源，评测 harness 共用）。
     """
     impl = os.environ.get("EXTRACTION_IMPL", "fake").strip().lower()
-    try:
-        return build_extractor(
-            impl,
-            base_url=os.environ.get("OLLAMA_BASE_URL"),
-            model=os.environ.get("OLLAMA_MODEL"),
-            api_key=os.environ.get("ZAI_API_KEY"),
-        )
-    except ValueError:
-        raise RuntimeError(
-            f"未知的 EXTRACTION_IMPL={impl!r}，可选值：fake / ollama / zai"
-        ) from None
+    return build_product_extractor(
+        impl, base_url=os.environ.get("OLLAMA_BASE_URL"), model=os.environ.get("OLLAMA_MODEL")
+    )
 
 
 def _default_transcriber() -> Transcriber:

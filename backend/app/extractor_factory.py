@@ -7,8 +7,14 @@ harness（evals.run，--impl 选择）共用本工厂，不得各自维护分派
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
 from app.extraction import Extractor
 from app.fake_extractor import FakeExtractor
+
+if TYPE_CHECKING:
+    from app.ollama_extractor import ChatCallable
 
 #: ollama 档默认服务地址。
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
@@ -27,6 +33,7 @@ def build_extractor(
     base_url: str | None = None,
     model: str | None = None,
     api_key: str | None = None,
+    ollama_transport_factory: Callable[[str], ChatCallable] | None = None,
 ) -> Extractor:
     """按实现名构造抽取器：fake（假件）/ ollama / zai（真实 LLM，缺省用 DEFAULT_*）。"""
     if impl == "fake":
@@ -37,6 +44,7 @@ def build_extractor(
         return OllamaExtractor(
             model=model or DEFAULT_MODEL,
             base_url=base_url or DEFAULT_BASE_URL,
+            transport_factory=ollama_transport_factory,
         )
     if impl == "zai":
         from app.zai_extractor import ZaiExtractor

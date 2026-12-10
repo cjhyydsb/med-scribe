@@ -115,10 +115,13 @@ class OllamaExtractor:
         model: str,
         base_url: str = DEFAULT_BASE_URL,
         transport: ChatCallable | None = None,
+        *,
+        transport_factory: Callable[[str], ChatCallable] | None = None,
     ) -> None:
         self._model = model
         self._base_url = base_url
         self._transport = transport
+        self._transport_factory = transport_factory or _default_transport
         self.dropped_anchor_field_count = 0
         self.removed_anchor_id_count = 0
 
@@ -127,7 +130,7 @@ class OllamaExtractor:
             # 无转写分段：无从抽取，全字段未提及（不浪费一次模型调用）
             return Draft.empty()
 
-        transport = self._transport or _default_transport(self._base_url)
+        transport = self._transport or self._transport_factory(self._base_url)
         self._transport = transport
         kwargs: dict[str, Any] = {
             "model": self._model,

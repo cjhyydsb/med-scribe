@@ -108,8 +108,8 @@ class Extractor(Protocol):
    .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
    ```
    - `EXTRACTION_IMPL`：`fake`（默认，行为与现状完全一致）| `ollama`；其他值启动即报错。
-   - `OLLAMA_BASE_URL`：Ollama 服务地址，默认 `http://127.0.0.1:11434`。
-   - `OLLAMA_MODEL`：模型名，默认 `qwen3.6:35b-a3b`（ADR-0006 开发档）。
+   - `OLLAMA_BASE_URL`：产品只接受 HTTP(S) 回环地址，默认 `http://127.0.0.1:11434`；`localhost` 固定连接 `127.0.0.1`。客户端不使用环境代理、不跟随重定向。非本机目标启动即报错；公开基准跑批的地址配置不受影响（ADR-0009）。
+   - `OLLAMA_MODEL`：本机模型名，默认 `qwen3.6:35b-a3b`（ADR-0006 开发档）。请连接由诊室管理的本机 Ollama，禁用其云功能（`OLLAMA_NO_CLOUD=1`），不要用转发服务代替。
 3. 用真实问诊转写验证抽取质量（8 字段召回、锚点正确性、未提及字段不编造），**这一步由使用者完成**。
 
 实现要点（与契约/笔记对应）：

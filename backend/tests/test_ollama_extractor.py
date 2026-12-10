@@ -247,14 +247,14 @@ def test_default_extractor_ollama_tier_reads_base_url_and_model(monkeypatch):
     from app.ollama_extractor import OllamaExtractor
 
     monkeypatch.setenv("EXTRACTION_IMPL", "ollama")
-    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.test:11434")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.2:11434")
     monkeypatch.setenv("OLLAMA_MODEL", "qwen3:8b")
 
     extractor = _default_extractor()
 
     assert isinstance(extractor, OllamaExtractor)
     assert extractor._model == "qwen3:8b"
-    assert extractor._base_url == "http://ollama.test:11434"
+    assert extractor._base_url == "http://127.0.0.2:11434"
 
 
 def test_default_extractor_rejects_unknown_impl(monkeypatch):
