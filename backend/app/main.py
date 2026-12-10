@@ -61,9 +61,29 @@ def _default_extractor() -> Extractor:
             impl,
             base_url=os.environ.get("OLLAMA_BASE_URL"),
             model=os.environ.get("OLLAMA_MODEL"),
+            api_key=os.environ.get("ZAI_API_KEY"),
         )
     except ValueError:
-        raise RuntimeError(f"未知的 EXTRACTION_IMPL={impl!r}，可选值：fake / ollama") from None
+        raise RuntimeError(
+            f"未知的 EXTRACTION_IMPL={impl!r}，可选值：fake / ollama / zai"
+        ) from None
+
+
+def _default_transcriber() -> Transcriber:
+    """按环境变量选择转写实现：fake（默认，假件）| funasr（SenseVoice 真实现）。"""
+    impl = os.environ.get("TRANSCRIPTION_IMPL", "fake").strip().lower()
+    if impl == "fake":
+        return FakeTranscriber()
+    if impl == "funasr":
+        import threading
+
+        from app.funasr_transcriber import FunASRTranscriber
+
+        transcriber = FunASRTranscriber()
+        # 后台预热：模型加载分钟级，提前到启动期完成，首次上传即推理
+        threading.Thread(target=transcriber.warmup, daemon=True).start()
+        return transcriber
+    raise RuntimeError(f"未知的 TRANSCRIPTION_IMPL={impl!r}，可选值：fake / funasr") from None
 
 
 def _default_app() -> FastAPI:
@@ -72,7 +92,7 @@ def _default_app() -> FastAPI:
     data_dir = Path(__file__).resolve().parent.parent / "data"
     return create_app(
         AppConfig(db_path=data_dir / "med-scribe.db", audio_dir=data_dir / "audio"),
-        FakeTranscriber(),
+        _default_transcriber(),
         _default_extractor(),
     )
 

@@ -16,11 +16,19 @@ DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 #: ollama 档默认模型名（ADR-0006 开发档；部署档 Qwen3-8B 经参数/环境变量覆盖）。
 DEFAULT_MODEL = "qwen3.6:35b-a3b"
 
+#: zai 档（智谱 GLM，OpenAI 兼容端点）默认服务地址与模型名。
+ZAI_DEFAULT_BASE_URL = "https://open.bigmodel.cn/api/coding/paas/v4"
+ZAI_DEFAULT_MODEL = "glm-5.3-flash"
+
 
 def build_extractor(
-    impl: str, *, base_url: str | None = None, model: str | None = None
+    impl: str,
+    *,
+    base_url: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
 ) -> Extractor:
-    """按实现名构造抽取器：fake（假件）或 ollama（真实 LLM，缺省用 DEFAULT_*）。"""
+    """按实现名构造抽取器：fake（假件）/ ollama / zai（真实 LLM，缺省用 DEFAULT_*）。"""
     if impl == "fake":
         return FakeExtractor()
     if impl == "ollama":
@@ -30,4 +38,12 @@ def build_extractor(
             model=model or DEFAULT_MODEL,
             base_url=base_url or DEFAULT_BASE_URL,
         )
-    raise ValueError(f"未知的抽取实现 {impl!r}，可选值：fake / ollama")
+    if impl == "zai":
+        from app.zai_extractor import ZaiExtractor
+
+        return ZaiExtractor(
+            model=model or ZAI_DEFAULT_MODEL,
+            base_url=base_url or ZAI_DEFAULT_BASE_URL,
+            api_key=api_key,
+        )
+    raise ValueError(f"未知的抽取实现 {impl!r}，可选值：fake / ollama / zai")
